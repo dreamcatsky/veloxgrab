@@ -1,6 +1,6 @@
 [package]
 name = "veloxgrab"
-version = "1.5.5"
+version = "1.5.6"
 description = "Video downloader built on yt-dlp"
 authors = ["dreamcatsky"]
 license = "MIT"
