@@ -28,15 +28,18 @@ jobs:
 
       # tauri 的构建脚本会校验 `bundle.resources` 里声明的文件是否存在，
       # 而 `src-tauri/bin/` 是 .gitignore 的本地依赖（发布构建时才下载
-      # yt-dlp）。CI 里没有它，cargo test 会直接死在 build script：
+      # yt-dlp 与 hpatchz）。CI 里没有它，cargo test 会直接死在 build script：
       #   resource path `bin\yt-dlp.exe` doesn't exist
-      # 测试不会执行这个二进制，放一个空占位即可。
-      - name: Stub yt-dlp resource
+      # （1.5.5 增量更新加了 `bin\hpatchz.exe` 资源后只占位了 yt-dlp，
+      # CI 自 cf3207f 起连续红在同一行。）测试不会执行这些二进制，
+      # 资源清单里列几个就放几个空占位——新增资源时这里要同步。
+      - name: Stub bundled tool resources
         shell: pwsh
         working-directory: src-tauri
         run: |
           New-Item -ItemType Directory -Force -Path bin | Out-Null
           Set-Content -Path bin/yt-dlp.exe -Value "" -NoNewline
+          Set-Content -Path bin/hpatchz.exe -Value "" -NoNewline
 
       - name: cargo test --lib
         working-directory: src-tauri
