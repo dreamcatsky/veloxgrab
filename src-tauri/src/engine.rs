@@ -439,6 +439,12 @@ pub fn cleanup_task_artifacts(dir: &std::path::Path, task: &Task) {
     }
 }
 
+/// 启动清理往下钻几层子目录（扫描根目录自身算第 0 层）。
+const STALE_SCAN_MAX_DEPTH: usize = 3;
+/// 一次启动清理最多访问多少个目录。下载目录可能被用户指到一个很大的盘，
+/// 深度限制管不了「一层里有上万个文件夹」的情况，靠这个数兜底。
+const STALE_SCAN_MAX_DIRS: usize = 2000;
+
 /// 启动时清理陈旧的临时产物。
 ///
 /// `cleanup_task_artifacts` 只在用户手动「移除任务」时触发，但下面这些情况
@@ -451,58 +457,131 @@ pub fn cleanup_task_artifacts(dir: &std::path::Path, task: &Task) {
 ///
 /// 只删超过 `max_age` 的，避免误伤另一个实例正在写的文件（单实例插件已经防了
 /// 多开，但崩溃重启后一段时间内用户可能还想续传，7 天是足够宽裕的窗口）。
+///
+/// 会往子目录里扫：临时文件跟目标文件同目录，而目标文件可能在根目录下的
+/// 子目录里（yt-dlp 输出模板带子目录、任务单独设了根目录下的保存路径）。
+/// 旧实现只看顶层一层，这类残片永远没人收。钻的深度与目录数都有上限，
+/// 符号链接/目录联接一律不跟进。
 pub fn cleanup_stale_artifacts(dir: &std::path::Path, max_age: std::time::Duration) {
     let Some(cutoff) = std::time::SystemTime::now().checked_sub(max_age) else {
         return;
     };
+    let mut budget = STALE_SCAN_MAX_DIRS;
+    scan_dir_for_stale(dir, 0, cutoff, &mut budget);
+}
 
-    // 时间戳读不到时一律当成「不陈旧」，宁可留垃圾也不误删
-    let is_stale = |p: &std::path::Path| -> bool {
-        std::fs::metadata(p)
-            .and_then(|m| m.modified())
-            .map(|t| t < cutoff)
-            .unwrap_or(false)
+/// 顶层与子目录共用：名字是否属于「我们的半成品」。
+fn is_stale_artifact_name(name: &str) -> bool {
+    // 直链临时文件现在带任务 id（`….veloxgrab-downloading.t…`），
+    // 不能只比对固定后缀，否则启动清理永远扫不到它们。
+    crate::direct::is_temp_artifact(name)
+        || name.ends_with(".veloxgrab-part")
+        || name.ends_with(".veloxgrab-part.tmp")
+}
+
+// 时间戳读不到时一律当成「不陈旧」，宁可留垃圾也不误删
+fn is_older_than(p: &std::path::Path, cutoff: std::time::SystemTime) -> bool {
+    std::fs::metadata(p)
+        .and_then(|m| m.modified())
+        .map(|t| t < cutoff)
+        .unwrap_or(false)
+}
+
+/// 递归扫一个目录：删陈旧半成品，遇到 `.veloxgrab-tmp` 交给
+/// `cleanup_tmp_root`，其余子目录在深度与预算允许时继续往下钻。
+fn scan_dir_for_stale(
+    dir: &std::path::Path,
+    depth: usize,
+    cutoff: std::time::SystemTime,
+    budget: &mut usize,
+) {
+    if *budget == 0 {
+        return;
+    }
+    *budget -= 1;
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
     };
-
-    // 1) 下载目录顶层的半成品
-    if let Ok(rd) = std::fs::read_dir(dir) {
-        for entry in rd.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
+    for entry in rd.flatten() {
+        // 用 entry 自带的类型信息而不是 path.is_file()/is_dir()：
+        // 它不跟随链接，链接指向哪里都不会被当成我们的清理对象。
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_dir() {
+            let is_tmp_root = path.file_name().is_some_and(|n| n == ".veloxgrab-tmp");
+            if is_tmp_root {
+                cleanup_tmp_root(&path, cutoff);
+            } else if depth < STALE_SCAN_MAX_DEPTH {
+                scan_dir_for_stale(&path, depth + 1, cutoff, budget);
             }
+        } else if ft.is_file() {
             let name = entry.file_name().to_string_lossy().to_string();
-            // 直链临时文件现在带任务 id（`….veloxgrab-downloading.t…`），
-            // 不能再只比对固定后缀，否则启动清理永远扫不到它们。
-            let is_partial = crate::direct::is_temp_artifact(&name)
-                || name.ends_with(".veloxgrab-part")
-                || name.ends_with(".veloxgrab-part.tmp");
-            if is_partial && is_stale(&path) {
+            if is_stale_artifact_name(&name) && is_older_than(&path, cutoff) {
                 let _ = std::fs::remove_file(&path);
             }
         }
     }
+}
 
-    // 2) `.veloxgrab-tmp` 下的子目录：空目录，或内容全部陈旧，就整个删掉。
-    //    正在下载的目录里必然有活跃的 `.part`，mtime 是新的，不会被误删。
-    let tmp_root = dir.join(".veloxgrab-tmp");
-    if let Ok(rd) = std::fs::read_dir(&tmp_root) {
-        for entry in rd.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let Ok(inner) = std::fs::read_dir(&path) else {
-                continue;
-            };
-            let entries: Vec<_> = inner.flatten().collect();
-            if entries.is_empty() || entries.iter().all(|e| is_stale(&e.path())) {
-                let _ = std::fs::remove_dir_all(&path);
-            }
+/// `.veloxgrab-tmp` 下的子目录：空目录，或整棵子树全部陈旧，就整个删掉。
+///
+/// 「全部陈旧」按整棵子树算而不是只看直接子项：目录的 mtime 只在增删
+/// 条目时才变，里面若还套着一层目录、下载正在往里写，外层目录的 mtime
+/// 看着是旧的——只看一层会把正在下载的目录判成陈旧删掉。
+fn cleanup_tmp_root(tmp_root: &std::path::Path, cutoff: std::time::SystemTime) {
+    let Ok(rd) = std::fs::read_dir(tmp_root) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() || ft.is_symlink() {
+            continue;
+        }
+        if dir_tree_is_stale(&path, cutoff) {
+            let _ = std::fs::remove_dir_all(&path);
         }
     }
     // 顺手把已经空掉的 `.veloxgrab-tmp` 本身删掉（非空时 remove_dir 会失败，无副作用）
-    let _ = std::fs::remove_dir(&tmp_root);
+    let _ = std::fs::remove_dir(tmp_root);
+}
+
+/// 目录里没有任何条目，或每个条目（目录递归）都早于 `cutoff`。
+/// 任何读不到/判断不了的情况都返回 false（不删）。空目录无论新旧都算可删：
+/// 它不承载任何续传数据。
+fn dir_tree_is_stale(dir: &std::path::Path, cutoff: std::time::SystemTime) -> bool {
+    let Ok(mut rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    loop {
+        match rd.next() {
+            None => return true,
+            Some(Err(_)) => return false,
+            Some(Ok(entry)) => {
+                let path = entry.path();
+                let Ok(ft) = entry.file_type() else {
+                    return false;
+                };
+                if ft.is_symlink() {
+                    return false;
+                }
+                if ft.is_dir() {
+                    if !dir_tree_is_stale(&path, cutoff) {
+                        return false;
+                    }
+                } else if !is_older_than(&path, cutoff) {
+                    return false;
+                }
+            }
+        }
+    }
 }
 
 /// 兜底查找：下载目录里在任务开始后生成、以标题开头的成品文件。
@@ -885,7 +964,9 @@ async fn run_download_inner(
     // 下载不带 Cookie 起步，失败后由 run_download 带 Cookie 重试。
     // 与 probe 保持一致：浏览器加密导致读不到 Cookie 时，
     // 不带 Cookie 反而更容易成功。
-    push_common_args(&mut cmd, &settings, with_cookies, &task.url);
+    // 代理凭据 / 请求头里的 key / HF token 走 stdin 配置，不挂在命令行上
+    let secret = push_common_args(&mut cmd, &settings, with_cookies, &task.url);
+    secret.apply(&mut cmd);
     // 任务自带的页面 Referer（浏览器扩展投递）：yt-dlp 的 --referer
     if let Some(r) = task.referer.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
         cmd.arg("--referer").arg(r);
@@ -912,9 +993,13 @@ async fn run_download_inner(
     cmd.arg("--no-simulate");
     cmd.arg("--").arg(&task.url);
 
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.stdin(if secret.is_empty() {
+        Stdio::null()
+    } else {
+        Stdio::piped()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
     // 万一 run_download_inner 提前返回（panic / 上层 ? 传播），别把子进程留成孤儿
     cmd.kill_on_drop(true);
 
@@ -970,6 +1055,11 @@ async fn run_download_inner(
         );
         return Ok(None);
     }
+
+    // 喂机密配置。yt-dlp 在读到 stdin 的 EOF 之前一直在等它——必须先于
+    // 下面两个读取任务；等到这里才喂，是为了让上面的取消检查先落地
+    // （已取消的任务没必要再喂配置）。
+    crate::ytdlp::feed_config(child.stdin.take(), &secret).await;
 
     let stdout = child.stdout.take().ok_or("无法读取 yt-dlp 输出")?;
     let stderr = child.stderr.take().ok_or("无法读取 yt-dlp 错误")?;
@@ -1925,6 +2015,123 @@ mod tests {
         assert!(!stale_dir.exists(), "内容全陈旧的临时目录应被删除");
         assert!(fresh_dir.exists(), "正在下载的临时目录必须保留");
         assert!(fresh_part.exists(), "活跃的 .part 文件必须保留");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 建「几秒前」的文件：把时间往回调而不是往前拨，断言统一用 1 秒的
+    /// 清理窗口，不依赖系统时间与文件系统的时间粒度。
+    fn write_aged(path: &std::path::Path, age: std::time::Duration) {
+        std::fs::write(path, b"x").unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        let t = std::time::SystemTime::now()
+            .checked_sub(age)
+            .expect("系统时间不该是 1970 年附近");
+        f.set_modified(t).unwrap();
+    }
+
+    fn fresh_root(tag: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "veloxgrab_cleanup_{tag}_{}",
+            crate::util::short_hash(&format!("{:?}", std::time::SystemTime::now()))
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn cleanup_scans_nested_dirs_with_depth_limit() {
+        let root = fresh_root("nested");
+        let week = std::time::Duration::from_secs(7 * 24 * 3600);
+
+        // 第 1 层子目录里的陈旧半成品：旧实现只扫顶层，永远漏掉
+        let l1 = root.join("Video");
+        std::fs::create_dir_all(&l1).unwrap();
+        let nested_stale = l1.join("movie.mp4.veloxgrab-downloading.t1_0");
+        write_aged(&nested_stale, week + week);
+        // 第 3 层（允许的最深一层）里的也要删
+        let l3 = root.join("a").join("b").join("c");
+        std::fs::create_dir_all(&l3).unwrap();
+        let deep_stale = l3.join("x.zip.veloxgrab-part");
+        write_aged(&deep_stale, week + week);
+        // 第 4 层超出深度上限：留着（宁可不删也不做无界扫描）
+        let l4 = root.join("a").join("b").join("c").join("d");
+        std::fs::create_dir_all(&l4).unwrap();
+        let too_deep = l4.join("y.zip.veloxgrab-part");
+        write_aged(&too_deep, week + week);
+        // 子目录里的新鲜半成品与正常文件都不能动
+        let nested_fresh = l1.join("fresh.mp4.veloxgrab-downloading.t2_0");
+        std::fs::write(&nested_fresh, b"x").unwrap();
+        let nested_real = l1.join("movie.mp4");
+        write_aged(&nested_real, week + week);
+
+        cleanup_stale_artifacts(&root, week);
+
+        assert!(!nested_stale.exists(), "子目录里的陈旧半成品应被删除");
+        assert!(!deep_stale.exists(), "深度上限内的陈旧半成品应被删除");
+        assert!(too_deep.exists(), "超出深度上限的不该被扫到");
+        assert!(nested_fresh.exists(), "子目录里的新鲜半成品必须保留");
+        assert!(nested_real.exists(), "子目录里的正常文件不能被误删");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cleanup_stops_at_dir_budget() {
+        let root = fresh_root("budget");
+        let now = std::time::SystemTime::now();
+        let cutoff = now + std::time::Duration::from_secs(60); // 一律算陈旧
+
+        // 预算 1：只够扫根目录自己，子目录进不去
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let in_sub = sub.join("a.veloxgrab-part");
+        std::fs::write(&in_sub, b"x").unwrap();
+        let mut budget = 1usize;
+        scan_dir_for_stale(&root, 0, cutoff, &mut budget);
+        assert_eq!(budget, 0, "根目录自身消耗掉唯一预算");
+        assert!(in_sub.exists(), "预算耗尽后不得继续进子目录");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cleanup_judges_tmp_dir_by_whole_tree() {
+        let root = fresh_root("tmp_tree");
+        let week = std::time::Duration::from_secs(7 * 24 * 3600);
+        // 临时根目录在子目录下（任务单独设了保存路径），旧实现连这个位置都不看
+        let tmp_root = root.join("sub").join(".veloxgrab-tmp");
+
+        // 里层套着目录、最里是正在写的 .part：整棵子树不算陈旧，必须保留
+        let active_inner = tmp_root.join("137-aaaaaaaa").join("fragments");
+        std::fs::create_dir_all(&active_inner).unwrap();
+        let live_part = active_inner.join("video.f137.mp4.part");
+        std::fs::write(&live_part, b"x").unwrap();
+
+        // 里层套着目录、最里的 .part 早就没动过：整棵删掉。
+        // 旧实现只看直接子项，而「里层目录」自身的 mtime 是刚建的，会误判成在用。
+        let dead_inner = tmp_root.join("140-bbbbbbbb").join("fragments");
+        std::fs::create_dir_all(&dead_inner).unwrap();
+        write_aged(&dead_inner.join("video.f140.mp4.part"), week + week);
+
+        // 子树里有一个陈旧文件、一个新鲜文件：有活跃内容就保留
+        let mixed_inner = tmp_root.join("22-cccccccc").join("fragments");
+        std::fs::create_dir_all(&mixed_inner).unwrap();
+        write_aged(&mixed_inner.join("old.f1.mp4.part"), week + week);
+        let mixed_live = mixed_inner.join("video.f22.mp4.part");
+        std::fs::write(&mixed_live, b"x").unwrap();
+
+        cleanup_stale_artifacts(&root, week);
+
+        assert!(live_part.exists(), "子树里有活跃文件时不得整目录删除");
+        assert!(
+            !tmp_root.join("140-bbbbbbbb").exists(),
+            "整棵子树陈旧的临时目录应被删除"
+        );
+        assert!(mixed_live.exists(), "新旧混放的目录按在用保留");
+        assert!(mixed_inner.join("old.f1.mp4.part").exists(), "保留的目录里不动单个文件");
+        assert!(tmp_root.exists(), "还有在用的临时目录时根目录保留");
 
         let _ = std::fs::remove_dir_all(&root);
     }

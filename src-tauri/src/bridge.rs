@@ -34,14 +34,20 @@
 //! 4. **每安装 token 门禁**（`bridge-token.txt`）：请求必须带 `X-VeloxGrab-Token`
 //!    头。Origin 只认 scheme 前缀，意味着任何已装扩展都能过 Origin 这关；token
 //!    挡的是「照抄公开值就能驱动下载器」的抄写型扩展——安装包/仓库里那份
-//!    token 只是**公开引导值**，首次运行即被替换成每安装随机值（见
-//!    `ensure_install_token`），副本存配置目录（安装器覆盖不到）：应用自更新
-//!    用公开值覆盖扩展目录后据此**还原**而不是再随机一次，已运行的扩展 SW
-//!    缓存的旧 token 继续有效，升级零摩擦。其它扩展的沙箱读不到本程序的
+//!    token 只是**公开引导值**，生效值一旦还是它，首次求值就换成每安装随机值
+//!    （见 `ensure_install_token` 的 Rotate 分支），副本存配置目录（安装器覆盖
+//!    不到）：应用自更新用公开值覆盖扩展目录后据此**还原**而不是再随机一次。
+//!    换值那一刻，正醒着的扩展 SW 缓存的是旧值，会吃到一次 403——扩展侧
+//!    （background.js）收到 token mismatch 后重读文件再试一次，用户无感；装的
+//!    还是旧版扩展 JS 时走「请刷新扩展」的提示。其它扩展的沙箱读不到本程序的
 //!    扩展目录与配置目录，「从 GitHub 抄 token」从此不成立。本机进程仍读得到
 //!    这两处文件——那本来就在威胁模型之外（能读写你磁盘的进程不需要经过
-//!    桥）。开发构建资源目录下没有扩展目录，token 缺席时**不启用**门禁
-//!    （fail-open）并打警告——否则 `tauri dev` 全靠手搓请求调试。
+//!    桥）。扩展目录写不进去（装在受保护目录）时**不轮换**，沿用现值并打警告：
+//!    桥接失联比 token 是公开值更糟。开发构建资源目录下没有扩展目录，token
+//!    缺席时**不启用**门禁（fail-open）并打警告——否则 `tauri dev` 全靠手搓
+//!    请求调试。
+//!    残余风险（如实声明）：Origin 不钉扩展 ID——只有 token 是「谁在调用」的
+//!    凭据。`/open-file` 另有一道对账：只放行任务表里已完成任务的输出文件。
 //! 5. `Host` 头必须精确等于 `127.0.0.1:58943`：把 DNS rebinding 从「靠
 //!    Origin 门禁间接覆盖」变成结构性不可能（rebinding 页面解析出的 evil.com
 //!    会作为 Host 出现，直接 403）。
@@ -148,6 +154,29 @@ fn install_token_path() -> Option<std::path::PathBuf> {
     dirs::config_dir().map(|d| d.join("VeloxGrab").join("bridge-token.txt"))
 }
 
+/// 安装包里随扩展分发的**公开引导值**（编译期内嵌，与 extension/bridge-token.txt
+/// 同源）。它进了 Git 和每一个安装包，不是秘密——存在的意义只是让扩展第一次
+/// 能连上桥。判定「生效值是不是还停在公开值」要拿它做对照。
+const PUBLIC_BOOTSTRAP_TOKEN_FILE: &str = include_str!("../../extension/bridge-token.txt");
+
+/// 上面那份文件的值（去首尾空白）。
+fn public_bootstrap_token() -> &'static str {
+    PUBLIC_BOOTSTRAP_TOKEN_FILE.trim()
+}
+
+/// 配置目录里的权威 token（生效值的来源，NM 宿主等旁路也要读它）。
+///
+/// 只在它**不是**公开引导值时返回：公开值人人可抄，拿它当凭据等于没有凭据
+/// （深链的 auto 凭证由它派生，见 deeplink.rs）。
+pub(crate) fn authority_token() -> Option<String> {
+    let v = install_token_path().and_then(|p| std::fs::read_to_string(p).ok())?;
+    let v = v.trim().to_string();
+    if v.is_empty() || v == public_bootstrap_token() {
+        return None;
+    }
+    Some(v)
+}
+
 /// 资源目录里的随包 token（公开引导值）。开发构建没有资源目录 → None。
 fn bundled_token_path() -> Option<std::path::PathBuf> {
     crate::ytdlp::resource_dir().map(|d| d.join("extension").join("bridge-token.txt"))
@@ -181,6 +210,27 @@ fn random_token() -> Option<String> {
     None
 }
 
+/// 读 token 文件：去首尾空白，空文件视同不存在。
+#[cfg(windows)]
+fn read_trim(p: &std::path::Path) -> Option<String> {
+    std::fs::read_to_string(p)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// 原子写 token：先写临时文件再 rename，扩展 SW 不会读到半截内容。
+#[cfg(windows)]
+fn write_atomic(p: &std::path::Path, s: &str) {
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = p.with_extension("txt.tmp");
+    if std::fs::write(&tmp, s).is_ok() {
+        let _ = std::fs::rename(&tmp, p);
+    }
+}
+
 /// 确保生效 token 存在并写回扩展目录，返回当前生效值。
 ///
 /// 判定读三个位置，优先级：配置目录（权威）> 扩展目录现值 > 随包引导值 > 新随机。
@@ -188,35 +238,23 @@ fn random_token() -> Option<String> {
 /// - 权威值存在：扩展目录里的值若与它不同（安装包覆盖、用户手改），用权威值
 ///   **还原**扩展目录——扩展 SW 每次醒来重读文件，缓存值只在 SW 生命周期内，
 ///   还原后下一轮 SW 就同步了。已装扩展若正持有被覆盖掉的旧值（极小窗口），
-///   会收到一次 403 并由前端提示「刷新扩展」，随后自愈。
-/// - 权威值缺席：**沿用扩展目录现值**（含随包公开值）并提升为权威——不强行
-///   换新，避免「重装系统丢配置目录」之外的场景里已加载扩展的缓存失效。
+///   会收到一次 403，扩展侧重读文件后自愈。
+/// - **生效值还是公开引导值**（权威值 = 公开值，或权威缺席而扩展目录里是
+///   公开值）：换成每安装随机值（`rotate_public_token`）。老用户从「公开值被
+///   提升为权威」的旧版本升上来也走这条——不轮换的话「每安装随机」对谁都
+///   不会发生。
+/// - 权威值缺席、扩展目录现值不是公开值（用户手改/孤儿值）：沿用并提升为
+///   权威，不强行换新。
 /// - 两处都空：生成随机值，同时写权威与扩展目录。
 ///
 /// 只在 token 门禁首次求值时调用一次（OnceLock），之后全部走内存缓存。
 #[cfg(windows)]
 fn ensure_install_token() -> Option<String> {
-    fn read_trim(p: &std::path::Path) -> Option<String> {
-        std::fs::read_to_string(p)
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-    }
-    fn write_atomic(p: &std::path::Path, s: &str) {
-        if let Some(parent) = p.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let tmp = p.with_extension("txt.tmp");
-        if std::fs::write(&tmp, s).is_ok() {
-            let _ = std::fs::rename(&tmp, p);
-        }
-    }
-
     let authority = install_token_path().and_then(|p| read_trim(&p));
     let installed = bundled_token_path().and_then(|p| read_trim(&p));
 
-    // 判定拆成纯函数（decision_for）；文件副作用（还原/提升/新写）只按它的
-    // 指示执行，便于单测三种分支的判定语义。
+    // 判定拆成纯函数（resolve_token_action）；文件副作用（还原/提升/轮换/新写）
+    // 只按它的指示执行，便于单测各分支的判定语义。
     let action = resolve_token_action(authority.as_deref(), installed.as_deref());
     let token = match action {
         TokenAction::KeepAuthority => {
@@ -229,10 +267,9 @@ fn ensure_install_token() -> Option<String> {
             }
             authority.unwrap()
         }
+        TokenAction::Rotate => rotate_public_token(authority, installed),
         TokenAction::PromoteInstalled => {
-            // 权威缺席：现值（可能是公开引导值）提升为权威，写入配置目录。
-            // 从公开值切到「公开值即权威」对请求方无感；真正的随机轮换发生在
-            // 下一次配置目录被清且扩展目录也被覆盖时——那已经是全新安装。
+            // 权威缺席且现值不是公开值：沿用并提升为权威，写入配置目录。
             let t = installed.unwrap();
             if let Some(p) = install_token_path() {
                 write_atomic(&p, &t);
@@ -257,26 +294,68 @@ fn ensure_install_token() -> Option<String> {
     Some(token)
 }
 
-/// token 轮换判定的三种动作（判定与文件 IO 分离，纯函数可单测）。
+/// token 轮换判定的四种动作（判定与文件 IO 分离，纯函数可单测）。
 #[derive(Debug, PartialEq, Eq)]
 enum TokenAction {
     /// 权威值生效；调用方负责把扩展目录还原成权威值。
     KeepAuthority,
-    /// 扩展目录现值提升为权威（权威缺席、引导值/现值在场）。
+    /// 生效值还是公开引导值：换成每安装随机值。
+    Rotate,
+    /// 扩展目录现值提升为权威（权威缺席、现值在场且不是公开值）。
     PromoteInstalled,
     /// 两处皆空：生成每安装随机值。
     GenerateFresh,
 }
 
 fn resolve_token_action(authority: Option<&str>, installed: Option<&str>) -> TokenAction {
-    match (
-        authority.map(str::trim).filter(|s| !s.is_empty()),
-        installed.map(str::trim).filter(|s| !s.is_empty()),
-    ) {
+    let authority = authority.map(str::trim).filter(|s| !s.is_empty());
+    let installed = installed.map(str::trim).filter(|s| !s.is_empty());
+    // 公开引导值进过 Git 和每个安装包，谁都能抄；它不能继续当生效值。
+    let is_public = |v: Option<&str>| v == Some(public_bootstrap_token());
+    match (authority, installed) {
+        (Some(a), _) if is_public(Some(a)) => TokenAction::Rotate,
+        (None, Some(i)) if is_public(Some(i)) => TokenAction::Rotate,
         (Some(_), _) => TokenAction::KeepAuthority,
         (None, Some(_)) => TokenAction::PromoteInstalled,
         (None, None) => TokenAction::GenerateFresh,
     }
+}
+
+/// 把公开引导值换成每安装随机值，返回轮换后实际生效的值。
+///
+/// 只有权威副本与扩展目录**都确认写成了新值**才切换——扩展读的是扩展目录里
+/// 的文件，那里写不进去（装在受保护目录、文件被占）却切到新值，等于把扩展
+/// 锁在门外。任一步没写成功就把权威副本恢复成轮换前的值，沿用旧值。
+#[cfg(windows)]
+fn rotate_public_token(previous_authority: Option<String>, installed: Option<String>) -> String {
+    let fallback = previous_authority
+        .clone()
+        .or_else(|| installed.clone())
+        .unwrap_or_else(|| public_bootstrap_token().to_string());
+    let Some(fresh) = random_token() else {
+        eprintln!("[bridge] 随机 token 生成失败，沿用现值");
+        return fallback;
+    };
+    let (Some(auth_path), Some(bundled_path)) = (install_token_path(), bundled_token_path()) else {
+        // 没有扩展目录可写（开发构建）：无处可换。
+        return fallback;
+    };
+    write_atomic(&auth_path, &fresh);
+    write_atomic(&bundled_path, &fresh);
+    let confirmed = read_trim(&bundled_path).as_deref() == Some(fresh.as_str())
+        && read_trim(&auth_path).as_deref() == Some(fresh.as_str());
+    if confirmed {
+        return fresh;
+    }
+    eprintln!("[bridge] 随机 token 未能写回扩展目录（目录只读或文件被占），本次沿用现值");
+    match (&previous_authority, install_token_path()) {
+        (Some(prev), Some(p)) => write_atomic(&p, prev),
+        (None, Some(p)) => {
+            let _ = std::fs::remove_file(&p);
+        }
+        _ => {}
+    }
+    fallback
 }
 
 #[cfg(not(windows))]
@@ -384,6 +463,12 @@ pub fn spawn(app: tauri::AppHandle) {
         // Host 门禁按实际监听地址登记（与写死的 PORT 一致；将来换端口
         // 只需要这里跟 bind 对齐，门禁判定不用改）。
         approve_host(format!("127.0.0.1:{PORT}"));
+
+        // 启动即求值一次 token（含公开值轮换），不等首个请求：NM 宿主冷启动
+        // 路径要用它派生 auto 凭证，晚一步的话老用户升级后第一次投递就会多弹
+        // 一次另存为面板；而且轮换带来的「扩展 SW 吃一次 403」发生在启动时，
+        // 不是用户第一次点击的时候。
+        let _ = bridge_token();
 
         for stream in listener.incoming() {
             match stream {
@@ -532,8 +617,14 @@ fn route(req: BridgeReq) -> RouteOutcome {
     }
 
     // /open-file：监视面板里「打开已完成文件」。扩展页面拿不到 Tauri 的
-    // invoke，只能经后台 SW 转一条 REST。校验与桌面 open_task_file 命令
-    // 相同（存在 + 是文件），执行走 opener——语义与主窗口「打开」一致。
+    // invoke，只能经后台 SW 转一条 REST。
+    //
+    // **必须对账**：请求里的 path 只在「任务表里某个已完成任务的输出文件」
+    // 里找得到才放行。只校验「存在且是文件」的话，这条端点等于「打开本机
+    // 任意文件」——拿到 token 的扩展可以让下载器替它执行 disk 上任何一个
+    // 有关联程序的文件（.exe/.bat/.lnk 都走 ShellExecute）。桌面端的
+    // open_task_file 不做这道闸，是因为它只被主窗口自己的按钮调用；桥的
+    // 调用方在浏览器里，信任等级不同。
     if path == "/open-file" {
         if method != "POST" {
             return static_outcome(405, "{\"ok\":false,\"error\":\"POST required\"}");
@@ -549,9 +640,19 @@ fn route(req: BridgeReq) -> RouteOutcome {
         let Some(p) = p else {
             return static_outcome(400, "{\"ok\":false,\"error\":\"need path\"}");
         };
+        use tauri::Manager;
         let Some(app) = APP.get() else {
             return static_outcome(503, "{\"ok\":false,\"error\":\"app not ready\"}");
         };
+        let Some(state) = app.try_state::<crate::commands::AppState>() else {
+            return static_outcome(503, "{\"ok\":false,\"error\":\"app not ready\"}");
+        };
+        if !path_is_done_task_output(state.inner(), &p) {
+            return static_outcome(
+                403,
+                "{\"ok\":false,\"error\":\"not a file produced by a VeloxGrab task\"}",
+            );
+        }
         use tauri_plugin_opener::OpenerExt;
         let path = std::path::PathBuf::from(&p);
         if !path.is_file() {
@@ -596,7 +697,7 @@ fn route(req: BridgeReq) -> RouteOutcome {
     } else {
         // GET 通道与 POST 同为扩展流量（Origin + token 门禁），auto=1 一并
         // 注入：语义见 build_link_from_json 的文档注释。
-        format!("veloxgrab://add?{query}&auto=1")
+        crate::deeplink::with_auto_proof(format!("veloxgrab://add?{query}&auto=1"))
     };
 
     RouteOutcome { status: 200, body: "{\"ok\":true}".to_string(), dispatched_link: Some(link) }
@@ -717,7 +818,8 @@ fn read_request(stream: &mut TcpStream, deadline: Instant) -> Result<BridgeReq, 
 /// ——每一处都是用户在浏览器里亲手点出来的）。下载拦截路径在送出后
 /// 会**取消浏览器自己的下载**，任务若再停在「另存为」面板等人确认，
 /// 用户没注意到面板的话这条下载就两边都消失了；所以扩展投递的任务
-/// 必须直接入队。手动构造的 `veloxgrab://` 链接不经过本函数，不带标记。
+/// 必须直接入队。手动构造的 `veloxgrab://` 链接不经过本函数，没有凭证
+/// （`vk`），即使自己写上 `auto=1` 也不被认可。
 pub fn build_link_from_json(body: &str) -> Result<String, String> {
     let v: serde_json::Value =
         serde_json::from_str(body).map_err(|e| format!("body 不是合法 JSON: {e}"))?;
@@ -751,7 +853,34 @@ pub fn build_link_from_json(body: &str) -> Result<String, String> {
             parts.push(format!("referer={}", urlencoding::encode(r)));
         }
     }
-    Ok(format!("veloxgrab://add?{}&auto=1", parts.join("&")))
+    Ok(crate::deeplink::with_auto_proof(format!(
+        "veloxgrab://add?{}&auto=1",
+        parts.join("&")
+    )))
+}
+
+/// `/open-file` 的对账：`p` 必须等于任务表里某个**已完成**任务的输出文件。
+///
+/// 只认 Done：进行中任务的输出路径指向临时文件，失败/取消的任务不该再给
+/// 「打开」入口。路径比较大小写不敏感（Windows 路径语义）。桥线程上不能
+/// await，任务表是 tokio Mutex——读快照的持锁窗口微秒级，block_on 不会卡住
+/// 运行时（任务泵不在这把锁里做长活）。
+fn path_is_done_task_output(state: &crate::commands::AppState, p: &str) -> bool {
+    let owned = tauri::async_runtime::block_on(async {
+        let guard = state.tasks.lock().await;
+        guard
+            .values()
+            .filter(|t| t.state == crate::engine::TaskState::Done)
+            .filter_map(|t| t.output_path.clone())
+            .collect::<Vec<String>>()
+    });
+    path_matches_done_task_output(owned.iter().map(String::as_str), p)
+}
+
+/// 上一函数的纯判定部分（可单测）：已完成任务的输出路径清单里有没有 `p`。
+fn path_matches_done_task_output<'a>(outputs: impl IntoIterator<Item = &'a str>, p: &str) -> bool {
+    let p = p.trim();
+    !p.is_empty() && outputs.into_iter().any(|o| o.trim().eq_ignore_ascii_case(p))
 }
 
 /// 扩展版本落后于桌面端的提醒：只弹一次（进程内 OnceLock 记账）。
@@ -1256,12 +1385,15 @@ mod tests {
         // 无断言：能跑完就是目的（panic 会拖垮调用它的连接线程）
     }
 
-    /// token 轮换判定。权威值存在 → 沿用（还原扩展目录由调用方执行）；
-    /// 权威缺席但引导/现值在场 → 提升为权威；两处皆空 → 生成新随机值。
+    /// token 轮换判定。生效值还是公开引导值 → 轮换（老用户升级上来也走这条）；
+    /// 权威值是随机值 → 沿用（还原扩展目录由调用方执行）；权威缺席但现值在场
+    /// 且不是公开值 → 提升为权威；两处皆空 → 生成新随机值。
     /// 空/纯空白输入与缺席同义。
     #[test]
     fn token_rotation_decision_prefers_authority() {
-        use TokenAction::{GenerateFresh, KeepAuthority, PromoteInstalled};
+        use TokenAction::{GenerateFresh, KeepAuthority, PromoteInstalled, Rotate};
+        let public = public_bootstrap_token();
+        assert!(!public.is_empty(), "内嵌的公开引导值不得为空");
         assert_eq!(
             resolve_token_action(Some("a"), Some("b")),
             KeepAuthority,
@@ -1279,6 +1411,49 @@ mod tests {
         );
         assert_eq!(resolve_token_action(None, None), GenerateFresh);
         assert_eq!(resolve_token_action(None, Some("")), GenerateFresh);
+
+        // 公开引导值不能继续当生效值——这是旧实现「每安装随机从不发生」的根子。
+        // 首次安装：权威缺席、扩展目录里是随包公开值
+        assert_eq!(resolve_token_action(None, Some(public)), Rotate);
+        // 老用户：旧版本把公开值提升成了权威
+        assert_eq!(resolve_token_action(Some(public), Some(public)), Rotate);
+        // 自更新把公开值写回扩展目录，但权威还是公开值 → 仍要轮换
+        assert_eq!(resolve_token_action(Some(public), Some("random-install-value")), Rotate);
+        // 权威已是随机值：即便扩展目录被安装包写回公开值也只还原、不再随机
+        assert_eq!(
+            resolve_token_action(Some("random-install-value"), Some(public)),
+            KeepAuthority
+        );
+    }
+
+    /// /open-file 对账：只有「已完成任务的输出文件」放行。目录前缀相同不算，
+    /// 空路径不放行，大小写按 Windows 路径语义不敏感。
+    #[test]
+    fn open_file_reconciles_against_done_task_outputs() {
+        let outputs = [
+            r"C:\Users\u\Downloads\软件\VeloxGrab_1.5.5_x64-setup.exe".to_string(),
+            r"C:\Users\u\Downloads\a.mp4".to_string(),
+        ];
+        let pick = |p: &str| path_matches_done_task_output(outputs.iter().map(String::as_str), p);
+        assert!(pick(r"C:\Users\u\Downloads\软件\VeloxGrab_1.5.5_x64-setup.exe"));
+        assert!(pick(r"c:\users\u\downloads\A.MP4"), "大小写不敏感");
+        assert!(!pick(r"C:\Users\u\Downloads\其它.exe"));
+        assert!(!pick(r"C:\Users\u\Downloads\软件"), "目录本身不是任务输出");
+        assert!(!pick(r"C:\Windows\System32\cmd.exe"), "本机任意文件不得放行");
+        assert!(!pick(""));
+        // 清单为空（刚启动、或任务表已清）一律拒
+        assert!(!path_matches_done_task_output(std::iter::empty(), r"C:\x"));
+    }
+
+    /// authority_token：只有「非公开的权威值」才算凭据。单测进程不写用户配置
+    /// 目录，这里只断言对公开值/空值的拒绝；真实随机值取决于本机是否装过，
+    /// 不作为断言对象。
+    #[test]
+    fn authority_token_never_returns_public_bootstrap() {
+        if let Some(v) = authority_token() {
+            assert_ne!(v, public_bootstrap_token(), "公开引导值不得作为凭据返回");
+            assert!(!v.trim().is_empty());
+        }
     }
 
     /// 每安装 token 必须是 64 位十六进制（32 随机字节），两次生成不重复。

@@ -14,15 +14,21 @@ jobs:
     name: Rust tests & clippy (Windows)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      # 第三方 action 钉到**提交 SHA**而不是浮动标签：`@v4` 这种标签可以被
+      # 上游仓库随时挪到别的提交，等于每次构建都在跑一份没人审过的第三方代码
+      # （它能读到仓库 token）。注释里留版本号，升级时用
+      # `gh api repos/<owner>/<repo>/git/ref/tags/<tag>` 查新 SHA 再改。
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # 与发布环境一致：本程序只发 Windows 版本，很多行为（路径语义、
       # FlushFileBuffers、taskkill）在别的平台上测不出真实结果。
-      - uses: dtolnay/rust-toolchain@stable
+      # `stable` 是线性推进的分支：钉住的是 action 脚本的提交，装的仍是
+      # 当时的最新稳定版 Rust（由 rustup 在运行时解析），不会冻结工具链版本。
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable，2026-11-15
         with:
           components: clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: "src-tauri -> target"
 
@@ -55,23 +61,22 @@ jobs:
     name: JS syntax check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # 前端零构建、零依赖：没有 bundler 能在编译期抓语法错误，
       # 这里用 node --check 把「改坏一个括号」挡在合并之前。
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "20"
 
+      # 清单按扩展名从 git 里枚举，不手写：手写那份漏了 content.js、
+      # make-patch.mjs 等 5 个文件，以后新增文件也不会再漏。
+      # 用 shell 循环而不是 xargs：不依赖 GNU 扩展参数，任一文件失败即失败。
       - name: node --check
         run: |
-          node --check src/app.js
-          node --check src/core.js
-          node --check src/theme.js
-          node --check extension/background.js
-          node --check extension/popup.js
-          node --check make-icon.js
-          node --check scripts/check-consistency.mjs
+          git ls-files -- '*.js' '*.mjs' | while read -r f; do
+            node --check "$f" || exit 1
+          done
 
       # 前端纯函数（core.js）的行为测试：app.js 的解构别名保证生产路径用的
       # 就是这些函数，锁的是真实现。

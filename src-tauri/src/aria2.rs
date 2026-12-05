@@ -27,14 +27,17 @@
 //!   用设置里的 `aria2_enabled` 开关控制；端口固定 6800 以兼容既有工具；
 //! - **强制 token**：开启时生成每安装随机 token（同桥的机制），请求里
 //!   `token:<secret>` 必须在 `params[0]` 或 query 里出现，否则 401/JSON-RPC 错误。
-//!   没有 token 的话，任何本机网页（含恶意网页的 `<form>`）都能往下载器里灌任务；
+//!   没有 token 的话，任何本机网页（含恶意网页的 `<form>`）都能往下载器里灌任务。
+//!   token 生成不出来（系统随机源故障、配置目录不可写）时**拒绝一切调用**，
+//!   不回退成无鉴权——「安全性优先于兼容性」在这条路上不留例外。
 //! - 下载目录同样走 `save_dir` 闸门：`addUri` 的 `dir` 选项不会绕过信任检查
 //!   ——这里只把它作为 `save_dir` 传下去，闸门在 `create_direct_task` 里照常执行。
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// aria2 的著名端口。固定它，第三方工具默认配置就能直接连上。
@@ -77,6 +80,9 @@ fn random_token() -> Option<String> {
 
 /// 确保 aria2 token 存在并返回。与桥 token 不同，这里**从不**回退到公开值：
 /// 端口固定且默认关闭，用户主动开启时才生成，安全性优先于兼容性。
+///
+/// 落盘失败仍然返回内存里的新值（本次进程内可用，下次启动换一个）；
+/// 只有「系统随机源都调不动」或「拿不到配置目录」才返回 None。
 fn ensure_token() -> Option<String> {
     let path = token_path()?;
     if let Ok(t) = std::fs::read_to_string(&path) {
@@ -96,14 +102,22 @@ fn ensure_token() -> Option<String> {
     Some(t)
 }
 
-static TOKEN: OnceLock<Option<String>> = OnceLock::new();
+/// 进程内生效的 token。只缓存**成功**生成的值：失败的 OnceLock<Option>
+/// 会把一次瞬时故障固化成整个进程周期的「无 token」。
+static TOKEN: OnceLock<String> = OnceLock::new();
 
+/// 当前生效 token；生成失败返回 None，且下一次调用会重试（不缓存失败）。
 fn token() -> Option<&'static str> {
     // 单元测试不碰用户的配置目录
     if cfg!(test) {
         return None;
     }
-    TOKEN.get_or_init(ensure_token).as_deref()
+    if let Some(t) = TOKEN.get() {
+        return Some(t.as_str());
+    }
+    let t = ensure_token()?;
+    let _ = TOKEN.set(t);
+    TOKEN.get().map(|s| s.as_str())
 }
 
 /// 前端展示用：当前生效的 token（开启 RPC 时提示用户填进第三方工具）。
@@ -115,7 +129,7 @@ pub fn current_token() -> Option<String> {
 pub fn aria2_info() -> serde_json::Value {
     serde_json::json!({
         "port": PORT,
-        "running": STARTED.load(std::sync::atomic::Ordering::SeqCst),
+        "running": is_running(),
         "token": current_token(),
     })
 }
@@ -151,10 +165,12 @@ pub enum RpcError {
     MethodNotFound,
     /// -32602 invalid params
     InvalidParams(String),
-    /// 1 通用错误（aria2 用它表示「任务创建失败」等）
+    /// 「任务创建失败」等
     Generic(String),
-    /// 401 由调用方在 HTTP 层处理；这里只表达「token 不对」
+    /// token 不对。aria2 对鉴权失败用的也是 1 号通用错误码
     Unauthorized,
+    /// token 生成不出来——服务在监听，但拒绝一切调用（不回退成无鉴权）
+    TokenUnavailable,
 }
 
 impl RpcError {
@@ -164,6 +180,7 @@ impl RpcError {
             RpcError::InvalidParams(_) => -32602,
             RpcError::Generic(_) => 1,
             RpcError::Unauthorized => 1,
+            RpcError::TokenUnavailable => 1,
         }
     }
     fn message(&self) -> String {
@@ -172,6 +189,11 @@ impl RpcError {
             RpcError::InvalidParams(m) => m.clone(),
             RpcError::Generic(m) => m.clone(),
             RpcError::Unauthorized => "unauthorized (missing or wrong token)".into(),
+            RpcError::TokenUnavailable => {
+                "RPC token could not be generated; check that the config directory is \
+                 writable, then restart VeloxGrab"
+                    .into()
+            }
         }
     }
 }
@@ -264,20 +286,31 @@ pub fn parse_add_uri(params: &[serde_json::Value]) -> Result<AddUriRequest, RpcE
     Ok(out)
 }
 
-/// 带 token 校验的路由判定（纯函数）。
+/// 鉴权判定（纯函数，便于单测）。调用方负责真正的建任务/查状态副作用；
+/// 这里只回答「这次调用该做什么」。返回 `Ok(())`（token 已剥离）或错误。
 ///
-/// 调用方负责真正的建任务/查状态副作用；这里只回答「这次调用该做什么」。
-/// 返回 `Ok(RpcCall)`（token 已剥离）或错误。
-pub fn authorize(call: &mut RpcCall, query_token: Option<&str>) -> Result<(), RpcError> {
-    // 测试环境（无 token）放行：token 相关行为由另一个测试覆盖
-    let Some(expected) = token() else {
-        return Ok(());
+/// `expected` 是当前生效 token。**None 表示 token 生成不出来——拒绝一切调用**。
+/// 早期这里是 `None => Ok(())`：token 生成一失败，RPC 就退化成「谁都能往
+/// 下载器里灌任务」，与模块头「强制 token」的声明正好相反。测试环境没有
+/// token，所有走 `authorize` 的测试都应预期被拒；需要放行的路径请直接测
+/// 下层的纯函数。
+pub fn authorize_against(
+    expected: Option<&str>,
+    call: &mut RpcCall,
+    query_token: Option<&str>,
+) -> Result<(), RpcError> {
+    let Some(expected) = expected.map(str::trim).filter(|t| !t.is_empty()) else {
+        return Err(RpcError::TokenUnavailable);
     };
     let got = strip_token(call, query_token);
     match got {
         Some(t) if constant_time_eq(t.as_bytes(), expected.as_bytes()) => Ok(()),
         _ => Err(RpcError::Unauthorized),
     }
+}
+
+pub fn authorize(call: &mut RpcCall, query_token: Option<&str>) -> Result<(), RpcError> {
+    authorize_against(token(), call, query_token)
 }
 
 /// 常量时间比较，避免通过响应时间逐字节猜 token。
@@ -324,14 +357,30 @@ pub fn response_err(id: &serde_json::Value, e: &RpcError) -> String {
     .to_string()
 }
 
-/// 当前进程里 RPC 是否已启动。设置开关切换时据此「开一次、关不掉」——
-/// 已 bind 的监听线程没有干净的停机路径，关闭开关的语义是「重启后不再监听」，
-/// 界面上如实说明。
-static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 监听状态机。设置开关切换时据此「开一次、关不掉」——已 bind 的监听线程
+/// 没有干净的停机路径，关闭开关的语义是「重启后不再监听」，界面上如实说明。
+///
+/// 三态而不是一个 bool：`STARTED.swap(true)` 排在 bind 之前，端口被别的程序
+/// 占着时 bind 失败，标志却已经是 true——`aria2_info` 报「运行中」，而且
+/// 之后再也不给重试（比如占端口的 aria2 退出后用户再切一次开关）。
+/// 现在「启动中」与「已监听」分开：只有 bind 成功才算 running；失败回到未启动。
+const STATE_IDLE: u8 = 0;
+const STATE_STARTING: u8 = 1;
+const STATE_LISTENING: u8 = 2;
+static STATE: AtomicU8 = AtomicU8::new(STATE_IDLE);
 
-/// 在后台线程里起监听（由设置开关决定是否调用）。只起一次。
+/// RPC 是否真的在监听 127.0.0.1:6800（bind 成功之后才为 true）。
+pub fn is_running() -> bool {
+    STATE.load(Ordering::SeqCst) == STATE_LISTENING
+}
+
+/// 在后台线程里起监听（由设置开关决定是否调用）。同一时刻只会有一个
+/// 启动尝试在飞；bind 失败后状态归零，可以再试。
 pub fn spawn(app: tauri::AppHandle) {
-    if STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+    if STATE
+        .compare_exchange(STATE_IDLE, STATE_STARTING, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
         return;
     }
     std::thread::spawn(move || {
@@ -339,11 +388,14 @@ pub fn spawn(app: tauri::AppHandle) {
             Ok(l) => l,
             Err(e) => {
                 eprintln!("[aria2] 无法监听 127.0.0.1:{PORT}: {e}");
+                // 归零：这次没起来，下次开关切换时允许再试
+                STATE.store(STATE_IDLE, Ordering::SeqCst);
                 use tauri::Emitter;
                 let _ = app.emit("aria2-offline", PORT);
                 return;
             }
         };
+        STATE.store(STATE_LISTENING, Ordering::SeqCst);
         eprintln!("[aria2] 已监听 http://127.0.0.1:{PORT}/jsonrpc");
         for stream in listener.incoming() {
             match stream {
@@ -435,13 +487,7 @@ fn dispatch(
             "enabledFeatures": ["AsyncDns"],
         })),
         "aria2.getGlobalOption" => Ok(serde_json::json!({})),
-        "aria2.getGlobalStat" => Ok(serde_json::json!({
-            "downloadSpeed": "0",
-            "uploadSpeed": "0",
-            "numActive": "0",
-            "numWaiting": "0",
-            "numStopped": "0",
-        })),
+        "aria2.getGlobalStat" => global_stat(app),
         "system.listMethods" => Ok(serde_json::json!(METHODS)),
         "aria2.addUri" => add_uri(app, call),
         "aria2.tellStatus" => tell_status(app, call),
@@ -460,13 +506,6 @@ fn add_uri(app: &tauri::AppHandle, call: &RpcCall) -> Result<serde_json::Value, 
     // 而这里在裸线程上。用 block_on 包一层：RPC 处理本身就是同步的，
     // 阻塞这个线程不影响 UI 线程。
     let app2 = app.clone();
-    let title = filename.clone().unwrap_or_else(|| {
-        url.rsplit('/')
-            .next()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("aria2")
-            .to_string()
-    });
     let created = tauri::async_runtime::block_on(async move {
         use tauri::Manager;
         let state = app2.state::<crate::commands::AppState>();
@@ -489,12 +528,97 @@ fn add_uri(app: &tauri::AppHandle, call: &RpcCall) -> Result<serde_json::Value, 
         .await
     });
     match created {
-        Ok(task) => {
-            let _ = title;
-            Ok(serde_json::json!(task.id))
-        }
+        Ok(task) => Ok(serde_json::json!(task.id)),
         Err(e) => Err(RpcError::Generic(e)),
     }
+}
+
+/// 任务表快照 + 各活动任务的瞬时速度（字节/秒）。
+///
+/// 任务表里只有给人读的速度字符串（`"1.2 MiB/s"`），没有数值；RPC 需要
+/// 字节/秒。这里拿**两次调用之间**累计下载字节数的差分来估：每个活动任务
+/// 记一份（累计字节, 时刻）快照，下次调用时算出差值。第一次调用（或间隔
+/// 太短）没有样本，速度记 0——宁可报 0 也不编数字。
+fn snapshot_with_speeds(app: &tauri::AppHandle) -> (Vec<crate::engine::Task>, HashMap<String, u64>) {
+    use tauri::Manager;
+    let state = app.state::<crate::commands::AppState>();
+    let tasks: Vec<crate::engine::Task> = tauri::async_runtime::block_on(async {
+        state.tasks.lock().await.values().cloned().collect()
+    });
+    let active: Vec<(String, u64)> = tasks
+        .iter()
+        .filter(|t| matches!(t.state, crate::engine::TaskState::Downloading | crate::engine::TaskState::Merging))
+        .map(|t| (t.id.clone(), t.downloaded_bytes))
+        .collect();
+    let mut guard = SPEED_SAMPLES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let (next, speeds) = diff_speeds(guard.take(), &active, Instant::now());
+    *guard = Some(next);
+    (tasks, speeds)
+}
+
+/// 差分速度（纯函数，便于单测）。
+///
+/// `prev` 是上次的活动任务快照；`active` 是本次的。返回（本次快照, 各任务
+/// 的字节/秒）。规则：
+/// - 间隔不足 200ms 不出样本（轮询很快时差分噪声大）；
+/// - 累计字节变少（重试、换清晰度从头下）按 0 计，不报负数；
+/// - 本次不再活动的任务从快照里剔除，表不会无限长。
+fn diff_speeds(
+    prev: Option<HashMap<String, (u64, Instant)>>,
+    active: &[(String, u64)],
+    now: Instant,
+) -> (HashMap<String, (u64, Instant)>, HashMap<String, u64>) {
+    let prev = prev.unwrap_or_default();
+    let mut next = HashMap::with_capacity(active.len());
+    let mut speeds = HashMap::new();
+    for (id, downloaded) in active {
+        if let Some((was, at)) = prev.get(id) {
+            let dt = now.saturating_duration_since(*at).as_secs_f64();
+            if dt >= 0.2 {
+                let delta = downloaded.saturating_sub(*was);
+                speeds.insert(id.clone(), (delta as f64 / dt) as u64);
+            }
+        }
+        next.insert(id.clone(), (*downloaded, now));
+    }
+    (next, speeds)
+}
+
+/// `aria2.getGlobalStat`：数字全部从任务表现算。
+fn global_stat(app: &tauri::AppHandle) -> Result<serde_json::Value, RpcError> {
+    let (tasks, speeds) = snapshot_with_speeds(app);
+    let (num_active, num_waiting, num_stopped) = stat_counts(tasks.iter().map(|t| &t.state));
+    let download_speed: u64 = speeds.values().copied().sum();
+    Ok(serde_json::json!({
+        "downloadSpeed": download_speed.to_string(),
+        "uploadSpeed": "0",
+        "numActive": num_active.to_string(),
+        "numWaiting": num_waiting.to_string(),
+        "numStopped": num_stopped.to_string(),
+    }))
+}
+
+/// 按 aria2 的口径给任务计数：(active, waiting, stopped)。
+///
+/// aria2 的 `waiting` = 排队 **+ 暂停**（暂停的任务仍在其队列里，等 unpause）；
+/// `stopped` = 完成 + 失败 + 取消（complete / error / removed）。
+fn stat_counts<'a>(
+    states: impl IntoIterator<Item = &'a crate::engine::TaskState>,
+) -> (usize, usize, usize) {
+    use crate::engine::TaskState;
+    let mut active = 0;
+    let mut waiting = 0;
+    let mut stopped = 0;
+    for s in states {
+        match s {
+            TaskState::Downloading | TaskState::Merging => active += 1,
+            TaskState::Queued | TaskState::Paused => waiting += 1,
+            TaskState::Done | TaskState::Failed | TaskState::Canceled => stopped += 1,
+        }
+    }
+    (active, waiting, stopped)
 }
 
 fn tell_status(app: &tauri::AppHandle, call: &RpcCall) -> Result<serde_json::Value, RpcError> {
@@ -503,15 +627,11 @@ fn tell_status(app: &tauri::AppHandle, call: &RpcCall) -> Result<serde_json::Val
         .first()
         .and_then(|v| v.as_str())
         .ok_or_else(|| RpcError::InvalidParams("tellStatus 需要 gid".into()))?;
-    use tauri::Manager;
-    let state = app.state::<crate::commands::AppState>();
-    let task = tauri::async_runtime::block_on(async {
-        let guard = state.tasks.lock().await;
-        guard.get(gid).cloned()
-    });
-    let Some(t) = task else {
+    let (all, speeds) = snapshot_with_speeds(app);
+    let Some(t) = all.into_iter().find(|t| t.id == gid) else {
         return Err(RpcError::Generic(format!("GID {gid} is not found")));
     };
+    let speed = speeds.get(&t.id).copied().unwrap_or(0);
     let total = t.total_bytes.unwrap_or(0);
     let done = t.downloaded_bytes;
     Ok(serde_json::json!({
@@ -519,7 +639,7 @@ fn tell_status(app: &tauri::AppHandle, call: &RpcCall) -> Result<serde_json::Val
         "status": state_to_aria2(&t.state),
         "totalLength": total.to_string(),
         "completedLength": done.to_string(),
-        "downloadSpeed": "0",
+        "downloadSpeed": speed.to_string(),
         "dir": t.save_dir.clone().unwrap_or_default(),
         "files": [{
             "index": "1",
@@ -532,6 +652,9 @@ fn tell_status(app: &tauri::AppHandle, call: &RpcCall) -> Result<serde_json::Val
         "errorMessage": t.error.clone().unwrap_or_default(),
     }))
 }
+
+/// 上次统计时各活动任务的（累计字节, 时刻）。见 `snapshot_with_speeds`。
+static SPEED_SAMPLES: Mutex<Option<HashMap<String, (u64, Instant)>>> = Mutex::new(None);
 
 fn read_http(
     stream: &mut std::net::TcpStream,
@@ -597,7 +720,12 @@ fn read_http(
 
 fn query_param(query: &str, key: &str) -> Option<String> {
     for pair in query.split('&') {
-        let (k, v) = pair.split_once('=')?;
+        // 没有 `=` 的参数（`?flag&token=x`）跳过即可。早期这里写的是
+        // `split_once('=')?`——第一个无值参数就让整个查询串解析成 None，
+        // 排在它后面的 token 跟着丢。
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
         if k.eq_ignore_ascii_case(key) {
             return urlencoding::decode(v).ok().map(|s| s.into_owned());
         }
@@ -750,10 +878,100 @@ mod tests {
     fn query_param_extracts_and_decodes() {
         assert_eq!(query_param("a=1&token=se%20cret", "token").as_deref(), Some("se cret"));
         assert_eq!(query_param("a=1", "token"), None);
+        // 回归：第一个参数没有 `=` 时，后面的 token 不能跟着丢
+        assert_eq!(
+            query_param("flag&token=abc", "token").as_deref(),
+            Some("abc"),
+            "无值参数不能让整个查询串解析失败"
+        );
+        assert_eq!(query_param("&&token=abc&&", "token").as_deref(), Some("abc"));
+    }
+
+    /// token 门禁：生成不出 token 时必须**拒绝**，不能回退成无鉴权。
+    #[test]
+    fn authorize_fails_closed_without_token() {
+        // 没有 token（系统随机源/配置目录故障）→ 一律拒绝，包括带了任意
+        // "token:xxx" 的请求
+        let mut c = call("aria2.getVersion", &serde_json::json!(["token:anything"]));
+        assert_eq!(authorize_against(None, &mut c, None), Err(RpcError::TokenUnavailable));
+        let mut c = call("aria2.getVersion", &serde_json::json!([]));
+        assert_eq!(
+            authorize_against(Some("   "), &mut c, Some("x")),
+            Err(RpcError::TokenUnavailable),
+            "空白 token 等同没有 token"
+        );
+
+        // 有 token：对得上放行，且 token 从 params 剥离
+        let mut c = call("aria2.addUri", &serde_json::json!(["token:secret", ["https://a/b"]]));
+        assert_eq!(authorize_against(Some("secret"), &mut c, None), Ok(()));
+        assert_eq!(c.params.len(), 1, "token 必须被剥离，只留 URL 数组");
+        // 对不上拒绝
+        let mut c = call("aria2.getVersion", &serde_json::json!(["token:wrong"]));
+        assert_eq!(authorize_against(Some("secret"), &mut c, None), Err(RpcError::Unauthorized));
+        // 完全不带 token 也拒绝
+        let mut c = call("aria2.getVersion", &serde_json::json!([]));
+        assert_eq!(authorize_against(Some("secret"), &mut c, None), Err(RpcError::Unauthorized));
+        // query 里的 token 同样认
+        let mut c = call("aria2.getVersion", &serde_json::json!([]));
+        assert_eq!(authorize_against(Some("secret"), &mut c, Some("secret")), Ok(()));
+        // TokenUnavailable 用 aria2 的通用错误码
+        assert_eq!(RpcError::TokenUnavailable.code(), 1);
+    }
+
+    /// 差分速度：间隔够长按差值算，字节回退按 0，间隔太短不出样本。
+    #[test]
+    fn diff_speeds_measures_bytes_per_second() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(2);
+        let prev = HashMap::from([
+            ("a".to_string(), (1000u64, t0)),
+            ("b".to_string(), (5000u64, t0)),
+            ("gone".to_string(), (1u64, t0)),
+        ]);
+        let active = vec![
+            ("a".to_string(), 5000u64), // 2 秒多了 4000 字节 → 2000 B/s
+            ("b".to_string(), 4000u64), // 字节变少（重试从头下）→ 0
+            ("new".to_string(), 300u64), // 没有上一次样本 → 不出数
+        ];
+        let (next, speeds) = diff_speeds(Some(prev.clone()), &active, t1);
+        assert_eq!(speeds.get("a"), Some(&2000));
+        assert_eq!(speeds.get("b"), Some(&0), "字节回退不得报负数");
+        assert!(!speeds.contains_key("new"), "第一次见到任务没有样本");
+        // 快照只留本次活动任务，表不会越积越长
+        assert_eq!(next.len(), 3);
+        assert!(!next.contains_key("gone"));
+
+        // 间隔太短：没有速度样本，但快照照常刷新
+        let soon = t0 + Duration::from_millis(50);
+        let (_, speeds) = diff_speeds(Some(prev.clone()), &active, soon);
+        assert!(speeds.is_empty());
+
+        // 上次没有快照（刚启动）：全 0
+        let (next, speeds) = diff_speeds(None, &active, t1);
+        assert!(speeds.is_empty());
+        assert_eq!(next.len(), 3);
+    }
+
+    /// aria2 的口径：waiting 含暂停，stopped 含失败与取消。
+    #[test]
+    fn global_stat_counts_follow_aria2_semantics() {
+        use TaskState::*;
+        let states = vec![
+            Downloading, Downloading, Merging, // 3 active
+            Queued, Paused,                    // 2 waiting
+            Done, Failed, Canceled, Done,     // 4 stopped
+        ];
+        assert_eq!(stat_counts(&states), (3, 2, 4));
+        let none: [TaskState; 0] = [];
+        assert_eq!(stat_counts(&none), (0, 0, 0));
+        // 一开始没启动任何监听时，running 必须是 false
+        assert!(!is_running());
     }
 
     /// 真 socket 端到端：listen 随机端口、跑与 handle 相同的接线，
-    /// 断言 JSON-RPC 响应结构与错误码（token 在测试环境缺席，门禁放行）。
+    /// 断言 JSON-RPC 响应结构与错误码。这里只走协议层方法（listMethods /
+    /// getVersion），**不经过 authorize**——门禁需要 AppHandle 之外的 token，
+    /// 其行为由 `authorize_fails_closed_without_token` 覆盖。
     #[test]
     fn socket_roundtrip_returns_jsonrpc_result() {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();

@@ -533,17 +533,8 @@ pub async fn update_now(
         let log_s = q(&log);
         let setup_s = q(&tmp);
         let exe_s = q(&exe);
-        let bat_body = format!(
-            "@echo off\r\n\
-             echo spawned> \"{log_s}\"\r\n\
-             ping -n 6 127.0.0.1 >nul\r\n\
-             echo installing>> \"{log_s}\"\r\n\
-             \"{setup_s}\" /S\r\n\
-             echo rc=%errorlevel%>> \"{log_s}\"\r\n\
-             start \"\" \"{exe_s}\"\r\n\
-             echo restarted>> \"{log_s}\"\r\n",
-        );
-        std::fs::write(&bat, bat_body).map_err(|e| format!("写安装脚本失败: {e}"))?;
+        std::fs::write(&bat, install_chain_script(&log_s, &setup_s, &exe_s))
+            .map_err(|e| format!("写安装脚本失败: {e}"))?;
         std::process::Command::new("cmd")
             .args(["/C", &bat.to_string_lossy()])
             .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
@@ -686,18 +677,8 @@ pub async fn update_now_patch(
         let old_s = q(&exe.with_extension("exe.old"));
         let out_s = q(&out_tmp);
         let log_s = q(&log);
-        let bat_body = format!(
-            "@echo off\r\n\
-             echo spawned> \"{log_s}\"\r\n\
-             ping -n 6 127.0.0.1 >nul\r\n\
-             move /y \"{exe_s}\" \"{old_s}\" >nul\r\n\
-             echo moved>> \"{log_s}\"\r\n\
-             move /y \"{out_s}\" \"{exe_s}\" >nul\r\n\
-             echo swapped>> \"{log_s}\"\r\n\
-             start \"\" \"{exe_s}\"\r\n\
-             echo restarted>> \"{log_s}\"\r\n",
-        );
-        std::fs::write(&bat, bat_body).map_err(|e| format!("写换文件脚本失败: {e}"))?;
+        std::fs::write(&bat, patch_chain_script(&log_s, &exe_s, &old_s, &out_s))
+            .map_err(|e| format!("写换文件脚本失败: {e}"))?;
         std::process::Command::new("cmd")
             .args(["/C", &bat.to_string_lossy()])
             .creation_flags(0x0800_0000)
@@ -712,6 +693,47 @@ pub async fn update_now_patch(
         app.exit(0);
     });
     Ok(())
+}
+
+/// 批处理脚本的固定开头：`@echo off` 之后**必须**紧跟 `chcp 65001`。
+///
+/// 脚本由本程序以 UTF-8 写盘，而 cmd 默认按系统 OEM 代码页逐行解码批处理
+/// （简体中文系统 = 936/GBK）。路径里只要有中文（中文用户名、装在中文目录），
+/// 就会被读成乱码，每一步都报「系统找不到指定的路径」——用户点了更新，
+/// 程序退出、不装、也不重启（实测：代码页 936 下 UTF-8 脚本写中文路径必挂；
+/// 加上这一行后三行含中文路径的脚本全部执行）。不选「按 GBK 写盘」是因为
+/// emoji、生僻字这类 GBK 表示不了的路径它会直接变成 `?`，UTF-8 没有这个问题。
+const BAT_HEADER: &str = "@echo off\r\nchcp 65001 >nul\r\n";
+
+/// 安装链脚本：等本进程退出 → 静默安装 → 重新拉起。三段路径均已去引号（见调用处 q）。
+#[cfg(any(windows, test))]
+fn install_chain_script(log: &str, setup: &str, exe: &str) -> String {
+    format!(
+        "{BAT_HEADER}\
+         echo spawned> \"{log}\"\r\n\
+         ping -n 6 127.0.0.1 >nul\r\n\
+         echo installing>> \"{log}\"\r\n\
+         \"{setup}\" /S\r\n\
+         echo rc=%errorlevel%>> \"{log}\"\r\n\
+         start \"\" \"{exe}\"\r\n\
+         echo restarted>> \"{log}\"\r\n",
+    )
+}
+
+/// 换文件链脚本（增量补丁路径）：等本进程退出 → 挪走旧 exe → 补丁产物就位 → 拉起。
+#[cfg(any(windows, test))]
+fn patch_chain_script(log: &str, exe: &str, old: &str, out: &str) -> String {
+    format!(
+        "{BAT_HEADER}\
+         echo spawned> \"{log}\"\r\n\
+         ping -n 6 127.0.0.1 >nul\r\n\
+         move /y \"{exe}\" \"{old}\" >nul\r\n\
+         echo moved>> \"{log}\"\r\n\
+         move /y \"{out}\" \"{exe}\" >nul\r\n\
+         echo swapped>> \"{log}\"\r\n\
+         start \"\" \"{exe}\"\r\n\
+         echo restarted>> \"{log}\"\r\n",
+    )
 }
 
 /// hpatchz.exe 的查找规则（与 ytdlp 的两级查找同构，少一层 %LOCALAPPDATA%）：
@@ -833,6 +855,37 @@ mod tests {
             "tag_name": "v9.9.9", "body": "", "html_url": "", "assets": []
         });
         assert!(!parse_release(&v, "1.0.0").available);
+    }
+
+    /// 两条落盘执行的脚本都必须先切 UTF-8 代码页再出现任何路径（见 BAT_HEADER），
+    /// 否则中文用户名下更新静默失败。用中文路径当输入，顺带锁住引号括路径的形态。
+    #[test]
+    fn chain_scripts_switch_to_utf8_before_any_path() {
+        let log = r"C:\Users\张三\AppData\Local\VeloxGrab\update.log";
+        let install = install_chain_script(log, r"D:\下载\VeloxGrab_1.5.5_x64-setup.exe", "C:\\a\\veloxgrab.exe");
+        let patch = patch_chain_script(log, "C:\\a\\veloxgrab.exe", "C:\\a\\veloxgrab.exe.old", "C:\\a\\new.exe");
+        for (name, body) in [("install", &install), ("patch", &patch)] {
+            assert!(body.starts_with("@echo off\r\nchcp 65001 >nul\r\n"), "{name} 脚本首两行: {body}");
+            let codepage_line = body.find("chcp 65001").unwrap();
+            let first_path_line = body.find("echo spawned>").unwrap();
+            assert!(codepage_line < first_path_line, "{name}: chcp 必须排在第一条路径之前");
+            // 中文用户名原样保留（UTF-8 写盘，cmd 按 65001 解码后即得正确路径）
+            assert!(body.contains("张三"), "{name} 脚本应原样包含中文用户名");
+        }
+        // 安装包所在目录名含中文（便携解压到中文目录的场景）
+        assert!(install.contains("下载"), "安装链应原样包含中文目录名");
+        // 安装链的关键步骤一个不少、顺序不变
+        let order = ["echo spawned>", "ping -n 6", "echo installing>>", " /S\r\n", "echo rc=", "start \"\"", "echo restarted>>"];
+        let mut cursor = 0;
+        for needle in order {
+            let at = install[cursor..].find(needle).unwrap_or_else(|| panic!("安装链缺步骤 {needle}"));
+            cursor += at + needle.len();
+        }
+        // 换文件链：先挪走旧 exe，再让补丁产物就位，最后拉起
+        let moved = patch.find("move /y \"C:\\a\\veloxgrab.exe\" \"C:\\a\\veloxgrab.exe.old\"").expect("先挪旧 exe");
+        let swapped = patch.find("move /y \"C:\\a\\new.exe\" \"C:\\a\\veloxgrab.exe\"").expect("再就位新 exe");
+        assert!(moved < swapped);
+        assert!(patch.ends_with("echo restarted>> \"C:\\Users\\张三\\AppData\\Local\\VeloxGrab\\update.log\"\r\n"));
     }
 
     #[test]

@@ -246,8 +246,10 @@ pub fn ensure_nm_registered() -> Result<(), String> {
     if let Some(parent) = manifest_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
     }
-    std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest).unwrap())
-        .map_err(|e| format!("write manifest: {e}"))?;
+    // 这里不 unwrap：本函数的返回类型本来就是 Result<String>，序列化失败
+    // 该走错误通道（启动时 lib.rs 会打日志），不该把一次注册失败升级成 panic。
+    let json = serde_json::to_string_pretty(&manifest).map_err(|e| format!("serialize manifest: {e}"))?;
+    std::fs::write(&manifest_path, json).map_err(|e| format!("write manifest: {e}"))?;
 
     for root in registry_roots() {
         set_hkcu_str(&format!(r"Software\{root}\NativeMessagingHosts\{NM_HOST_NAME}"), &manifest_path.to_string_lossy())?;

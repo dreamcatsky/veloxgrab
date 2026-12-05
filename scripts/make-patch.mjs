@@ -36,6 +36,11 @@ import os from "node:os";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 const HDIFF_TAG = "v5.1.3"; // HDiffPatch 工具钉版本：补丁格式升级会破坏兼容
+// 压缩包的 SHA-256。上游不发校验文件，钉的是压缩包本身的哈希（首次获取时
+// 与本地已在用的 hpatchz.exe 比对一致）。这两个常量必须与
+// .github/workflows/release.yml 的 HDIFF_VERSION / HDIFF_ZIP_SHA256 同步。
+// 这些工具会从 Release 下载到本机执行，对不上的包不能用。
+const HDIFF_ZIP_SHA256 = "77f141386e5d8f785c1c846e10fbbc19b6c05aa00e3f59cc44670fb3f0e2ae94";
 
 const arg = (name) => {
   const i = process.argv.indexOf(name);
@@ -74,6 +79,12 @@ function main() {
       "--pattern", `hdiffpatch_${HDIFF_TAG}_bin_windows64.zip`,
       "--output", zip, "--clobber",
     ]);
+    // 先校验再解压：包对不上就删掉，别留在 tools 目录里下次被当成「已缓存」。
+    const actual = crypto.createHash("sha256").update(fs.readFileSync(zip)).digest("hex");
+    if (actual !== HDIFF_ZIP_SHA256) {
+      fs.rmSync(zip, { force: true });
+      throw new Error(`HDiffPatch 压缩包 SHA-256 不匹配：期望 ${HDIFF_ZIP_SHA256}，实际 ${actual}`);
+    }
     // 工具在 zip 的顶层子目录里，include 过滤器匹配不到相对路径——
     // 包里只有 hdiffz/hpatchz 两个 exe，全量解出来就是平铺的
     run("7z", ["e", "-y", zip, `-o${tools}`]);

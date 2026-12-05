@@ -106,7 +106,11 @@ async function fetchTasksSnapshot() {
       headers: await bridgeHeaders(),
       body: "{}",
     });
-    if (!res.ok) return [];
+    if (!res.ok) {
+      // 403 = 手里的 token 过期（桌面端刚换过值）：清缓存，下次轮询现读文件
+      if (res.status === 403) bridgeToken = null;
+      return [];
+    }
     const j = await res.json().catch(() => ({}));
     return (j && j.tasks) || [];
   } catch {
@@ -257,6 +261,8 @@ async function ping() {
       }),
       cache: "no-store",
     });
+    // 403 = 手里的 token 过期（桌面端刚换过值）：清缓存，下次现读文件
+    if (res.status === 403) bridgeToken = null;
     console.log("[veloxgrab] ping", res.status);
   } catch (e) {
     console.warn("[veloxgrab] ping failed:", String(e));
@@ -516,6 +522,8 @@ async function bridgeAlive() {
       signal: ctrl.signal,
     });
     clearTimeout(timer);
+    // 403 = 手里的 token 过期（桌面端刚换过值）：清缓存，下次现读文件
+    if (res.status === 403) bridgeToken = null;
     return res.ok;
   } catch {
     return false;
@@ -569,9 +577,11 @@ function getConfig() {
 // 桥要求请求携带共享 token（bridge-token.txt 随扩展打包，桌面端从同一文件读）。
 // Origin 门禁只认 scheme 前缀——任何已装扩展都能通过；token 挡的是「照抄公开
 // 值就能驱动下载器」的抄写型扩展：包里的这份只是公开引导值，VeloxGrab 首次
-// 运行会把它替换成每安装随机值（本扩展沙箱读不到桌面端的配置目录，抄不到）。
-// 每次运行都现读文件不缓存：桌面端自更新覆盖本文件后，SW 下一轮醒来拿到的
-// 就是新值。旧版扩展不带这个头：桌面端回 403 + 更新提示，此时只剩协议/剪贴板兜底。
+// 求值时就把它换成每安装随机值，并写回本文件（本扩展沙箱读不到桌面端的配置
+// 目录，抄不到）。SW 生命周期内缓存一份：桌面端换值 / 自更新覆盖本文件后，本 SW
+// 手里是旧值，会吃到一次 403——各调用点收到 403 即清缓存，下一次请求现读文件
+// 就是新值；主投递路径（send）更是当场重读重发一次。旧版扩展不带这个头：
+// 桌面端回 403 + 更新提示，此时只剩协议/剪贴板兜底。
 let bridgeToken = null;
 
 async function getBridgeToken() {
@@ -594,6 +604,51 @@ async function bridgeHeaders() {
 }
 
 // ---------- 发送 ----------
+
+/**
+ * 经本地桥投递一次。网络层失败（连不上/超时）才抛错，由 send() 兜底转协议拉起。
+ *
+ * 返回 `{ ok, diag, tokenMismatch }`：
+ * - `ok: true` 已送达；
+ * - `tokenMismatch: true` 桌面端的 token 与本扩展手里的不一样（它刚换过值）；
+ * - 其余 = 桥在跑但拒了，`diag` 带状态码供面板显示。
+ */
+async function bridgePost(target) {
+  const ctrl = new AbortController();
+  // 桥是本机进程，正常几毫秒就回；2 秒还没回说明 VeloxGrab 没在运行。
+  const timer = setTimeout(() => ctrl.abort(), 2000);
+  try {
+    const res = await fetch(`${BRIDGE}/add`, {
+      method: "POST",
+      headers: await bridgeHeaders(),
+      body: JSON.stringify({
+        url: target.url,
+        name: target.filename || "",
+        dir: target.dir || "",
+        threads: target.threads || 0,
+        // 防盗链直链需要页面 Referer；空串由桌面端忽略
+        referer: target.referer || "",
+      }),
+      signal: ctrl.signal,
+    });
+    const j = await res.json().catch(() => ({}));
+    if (res.ok && j && j.ok) {
+      startMonitorPoll();
+      return { ok: true, diag: "bridge:direct" };
+    }
+    // 门禁拒的响应一律 403；body 里的 error 带 token 字样 = token 不匹配。
+    const tokenMismatch = !!(j && j.error && /token/i.test(String(j.error)));
+    return {
+      ok: false,
+      tokenMismatch,
+      diag: tokenMismatch
+        ? "bridge:token-mismatch"
+        : `bridge:http-${res.status}${res.ok ? "-reject" : ""}`,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /**
  * 把一条下载请求交给 VeloxGrab。
@@ -619,42 +674,24 @@ async function send(target) {
   if (!/^https?:/i.test(target.url)) return { ok: false, diag: "scheme-not-http" };
 
   // 1. 本地桥
+  //
+  //    token mismatch 重试一次：桌面端会把公开引导值换成每安装随机值
+  //    （bridge.rs 的 rotate_public_token），换值那一刻本 SW 缓存的还是旧值。
+  //    磁盘上的文件已经是新值，清缓存重读再发一次即可，用户无感。旧写法把
+  //    这段处理放在 `if (res.ok)` 里——桥回的是 403，那段代码永远走不到。
   try {
-    const ctrl = new AbortController();
-    // 桥是本机进程，正常几毫秒就回；2 秒还没回说明 VeloxGrab 没在跑。
-    const timer = setTimeout(() => ctrl.abort(), 2000);
-    const res = await fetch(`${BRIDGE}/add`, {
-      method: "POST",
-      headers: await bridgeHeaders(),
-      body: JSON.stringify({
-        url: target.url,
-        name: target.filename || "",
-        dir: target.dir || "",
-        threads: target.threads || 0,
-        // 防盗链直链需要页面 Referer；空串由桌面端忽略
-        referer: target.referer || "",
-      }),
-      signal: ctrl.signal,
-    });
-    clearTimeout(timer);
-    if (res.ok) {
-      const j = await res.json().catch(() => ({}));
-      if (j && j.ok) {
-        startMonitorPoll();
-        return { ok: true, diag: "bridge:direct" };
-      }
-      // 403 + token mismatch 说明桌面端比扩展新（要求共享 token），把原因
-      // 带给用户，别让「点了没反应」重演。
-      if (j && j.error && /token/i.test(String(j.error))) {
+    let r = await bridgePost(target);
+    if (r.tokenMismatch) {
+      bridgeToken = null;
+      r = await bridgePost(target);
+      if (r.tokenMismatch) {
         notify("VeloxGrab 已更新", "请到 chrome://extensions 刷新 VeloxGrab 扩展后再试");
         return { ok: false, diag: "bridge:token-mismatch" };
       }
-      // 桥在跑但业务层拒了这条（2xx + ok:false）：进程活着，再拉起无济于事，
-      // 直接带诊断返回。
-      return { ok: false, diag: `bridge:http-${res.status}-reject` };
     }
-    // 桥在跑但回了非 2xx（Origin 门禁等）：进程明明活着，拉起毫无意义。
-    return { ok: false, diag: `bridge:http-${res.status}` };
+    // 到这里要么成功，要么「桥在跑但拒了这条」——进程明明活着，拉起无济于事，
+    // 直接带诊断返回。
+    return r;
   } catch {
     // 桥不可用 → 走协议拉起
   }

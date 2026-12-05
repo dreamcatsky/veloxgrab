@@ -153,8 +153,75 @@ fn resolve_ffmpeg_uncached() -> Option<PathBuf> {
 ///   导致**本来能下载的视频也解析失败**。
 ///
 /// 所以正确姿势是按需降级：先不带 Cookie 试，失败了再带上。
-pub fn push_common_args(cmd: &mut Command, settings: &Settings, with_cookies: bool, url: &str) {
-    push_common_args_opt(cmd, settings, with_cookies, url, true);
+/// 机密选项打包成的标准输入配置（yt-dlp 的 `--config -`）。
+///
+/// ## 为什么要走 stdin
+///
+/// 进程命令行在本机是公开信息——任务管理器、任何进程的 WMI 查询都看得到。
+/// 代理地址里的密码、自定义请求头里的 API key、HuggingFace token 以前都作为
+/// `--proxy` / `--add-headers` 参数直接挂在 yt-dlp 的命令行上：设置里用 DPAPI
+/// 加密落盘，进程一启动就明文躺在命令行里，加密形同虚设。
+///
+/// ## 怎么用
+///
+/// 1. `push_common_args*` 返回本类型（机密项**不**进命令行）；
+/// 2. `apply` 把 `--config -` 加进命令行（没有机密项时什么都不加）；
+/// 3. 进程启动后由调用方把 `text()` 写进它的标准输入再关闭——解析任务走
+///    `run_with_secret_config`，下载任务走 `feed_config`。
+///
+/// ## 格式
+///
+/// 一行一个选项，值用双引号包起来。yt-dlp 按 shlex 规则解析配置：`"` 写成
+/// `\"`、`\` 写成 `\\`（实测 v2026.08.19：引号内的空格、`#`、`@` 原样保留）。
+#[derive(Debug, Default, Clone)]
+pub struct SecretConfig {
+    lines: Vec<String>,
+}
+
+impl SecretConfig {
+    /// 追加一个「标志 + 值」的机密选项。
+    ///
+    /// 值里含换行 / NUL 时**拒绝**并返回 false：配置是一行一个选项，换行会
+    /// 把值的后半截变成另一条选项（等于让一个请求头的值注入任意 yt-dlp
+    /// 参数）。设置层已经校验过这些值，这里是不依赖上游的最后一道闸。
+    pub fn push(&mut self, flag: &str, value: &str) -> bool {
+        if value.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+            return false;
+        }
+        self.lines.push(format!(
+            "{flag} \"{}\"",
+            value.replace('\\', "\\\\").replace('"', "\\\"")
+        ));
+        true
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    /// 喂给 yt-dlp 标准输入的完整文本（每个选项一行）。
+    pub fn text(&self) -> String {
+        let mut s = self.lines.join("\n");
+        s.push('\n');
+        s
+    }
+
+    /// 把 `--config -` 加进命令行。没有机密项时什么都不加——调用方照常把
+    /// 子进程的 stdin 关掉即可。
+    pub fn apply(&self, cmd: &mut Command) {
+        if !self.is_empty() {
+            cmd.arg("--config").arg("-");
+        }
+    }
+}
+
+pub fn push_common_args(
+    cmd: &mut Command,
+    settings: &Settings,
+    with_cookies: bool,
+    url: &str,
+) -> SecretConfig {
+    push_common_args_opt(cmd, settings, with_cookies, url, true)
 }
 
 /// `push_common_args` 的可选版本：`no_playlist` 单独控制。
@@ -162,13 +229,17 @@ pub fn push_common_args(cmd: &mut Command, settings: &Settings, with_cookies: bo
 /// 播放列表解析必须**放开** `--no-playlist`（否则 yt-dlp 只返回合集里的第一个
 /// 条目），而单条下载仍要禁止它——不禁止的话，用户粘一个带 `&list=` 的视频
 /// 地址，点一次下载会把整个合集都拽下来。
+///
+/// 机密项（代理凭据、自定义请求头、HF token）不进命令行，走返回的
+/// `SecretConfig`（见其文档）。
 pub fn push_common_args_opt(
     cmd: &mut Command,
     settings: &Settings,
     with_cookies: bool,
     url: &str,
     no_playlist: bool,
-) {
+) -> SecretConfig {
+    let mut secret = SecretConfig::default();
     cmd.arg("--no-warnings");
     if no_playlist {
         cmd.arg("--no-playlist");
@@ -203,12 +274,14 @@ pub fn push_common_args_opt(
         cmd.arg("--limit-rate")
             .arg(format!("{}K", settings.rate_limit_kb));
     }
+    // 代理地址可能带 `user:pass@`：整条走 stdin，不出现在命令行
     if let Some(p) = settings.proxy_url() {
-        cmd.arg("--proxy").arg(p);
+        secret.push("--proxy", &p);
     }
     // 自定义请求头（防盗链 Referer / UA / API key）。yt-dlp 对 UA 和 Referer
     // 有专门参数，其余走 --add-headers；这里只做映射，校验已在
     // Settings::headers_for_url 里完成（白名单 + host 作用域）。
+    // --add-headers 一律走 stdin：请求头的值常是 API key。
     let hf_auth = settings.hf_token_trimmed().is_some() && crate::util::is_huggingface_url(url);
     for (name, value) in settings.headers_for_url(url) {
         // HuggingFace token 已经用同一头名注入，避免发出两条 Authorization
@@ -220,7 +293,7 @@ pub fn push_common_args_opt(
         } else if name.eq_ignore_ascii_case("referer") {
             cmd.arg("--referer").arg(value);
         } else {
-            cmd.arg("--add-headers").arg(format!("{name}:{value}"));
+            secret.push("--add-headers", &format!("{name}:{value}"));
         }
     }
 
@@ -233,10 +306,48 @@ pub fn push_common_args_opt(
     // 查询串里带域名的任意 URL 也判中，等于把 token 交给攻击者。
     if let Some(tok) = settings.hf_token_trimmed() {
         if crate::util::is_huggingface_url(url) {
-            cmd.arg("--add-headers")
-                .arg(format!("Authorization:Bearer {tok}"));
+            secret.push("--add-headers", &format!("Authorization:Bearer {tok}"));
         }
     }
+    secret
+}
+
+/// 把机密配置喂给**已启动**的子进程，然后关闭它的 stdin。
+///
+/// 子进程在读到 EOF 之前会一直等配置——所以必须在读它的输出之前调用，
+/// 否则两边互等死锁。配置只有几百字节、子进程一启动就读它，写入不会被
+/// 对方的输出堵住。写失败（子进程已退出）不向上传：让后续的 wait 给出
+/// 真实的退出码和 stderr，比在这里编一个错误强。
+pub async fn feed_config(stdin: Option<tokio::process::ChildStdin>, cfg: &SecretConfig) {
+    if cfg.is_empty() {
+        return;
+    }
+    use tokio::io::AsyncWriteExt;
+    if let Some(mut stdin) = stdin {
+        let _ = stdin.write_all(cfg.text().as_bytes()).await;
+        // stdin 在语句末尾 drop → 子进程读到「配置结束」
+    }
+}
+
+/// 启动子进程、喂完机密配置、等它跑完并收齐输出（stdout + stderr）。
+///
+/// `tokio::process::Command::output` 会直接关掉 stdin，子进程读到的是空配置，
+/// 没法喂；所以这里手动 spawn → 写 stdin → `wait_with_output`。调用方仍需
+/// 自己设 `kill_on_drop(true)`：超时丢弃 future 时子进程会被一起带走。
+async fn run_with_secret_config(
+    mut cmd: Command,
+    cfg: &SecretConfig,
+) -> std::io::Result<std::process::Output> {
+    cmd.stdin(if cfg.is_empty() {
+        Stdio::null()
+    } else {
+        Stdio::piped()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    feed_config(child.stdin.take(), cfg).await;
+    child.wait_with_output().await
 }
 
 /// 用户是否配置了任何 Cookie 来源
@@ -463,11 +574,9 @@ async fn run_probe(
 ) -> Result<Vec<u8>, String> {
     let mut cmd = Command::new(ytdlp);
     cmd.arg("-J");
-    push_common_args(&mut cmd, settings, with_cookies, url);
+    let secret = push_common_args(&mut cmd, settings, with_cookies, url);
+    secret.apply(&mut cmd);
     cmd.arg("--").arg(url);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
 
     #[cfg(windows)]
     {
@@ -478,7 +587,7 @@ async fn run_probe(
     // 超时丢弃 future 时把子进程一起带走，别留下孤儿 yt-dlp
     cmd.kill_on_drop(true);
 
-    let output = tokio::time::timeout(budget, cmd.output())
+    let output = tokio::time::timeout(budget, run_with_secret_config(cmd, &secret))
         .await
         .map_err(|_| {
             format!(
@@ -819,11 +928,9 @@ async fn run_playlist_probe(
 ) -> Result<Vec<u8>, String> {
     let mut cmd = Command::new(ytdlp);
     cmd.arg("-J").arg("--flat-playlist");
-    push_common_args_opt(&mut cmd, settings, with_cookies, url, false);
+    let secret = push_common_args_opt(&mut cmd, settings, with_cookies, url, false);
+    secret.apply(&mut cmd);
     cmd.arg("--").arg(url);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -831,7 +938,7 @@ async fn run_playlist_probe(
     }
     cmd.kill_on_drop(true);
 
-    let output = tokio::time::timeout(budget, cmd.output())
+    let output = tokio::time::timeout(budget, run_with_secret_config(cmd, &secret))
         .await
         .map_err(|_| {
             format!(
@@ -1046,7 +1153,7 @@ mod tests {
             ..Settings::default()
         };
         let mut cmd = Command::new("yt-dlp");
-        push_common_args(&mut cmd, &settings, false, "https://www.example.com/v");
+        let cfg = push_common_args(&mut cmd, &settings, false, "https://www.example.com/v");
         let args: Vec<String> = cmd
             .as_std()
             .get_args()
@@ -1061,12 +1168,17 @@ mod tests {
         };
         assert_eq!(value_after("--referer"), "https://example.com/");
         assert_eq!(value_after("--user-agent"), "UA/1");
-        assert!(args.iter().any(|a| a == "X-Api-Key:k"));
+        // 自定义头走 stdin 配置，不出现在命令行
+        assert!(cfg.text().contains("--add-headers \"X-Api-Key:k\""), "{}", cfg.text());
+        assert!(!args.iter().any(|a| a.contains("X-Api-Key")), "机密头不得出现在命令行: {args:?}");
+        assert!(!cfg.text().contains("Host:evil.example"));
         assert!(!args.iter().any(|a| a.contains("Host:evil.example")));
+        cfg.apply(&mut cmd);
+        assert!(cmd.as_std().get_args().any(|a| a == "--config"));
 
-        // 作用域外的 host 不应带任何自定义头
+        // 作用域外的 host 不应带任何自定义头（机密配置因此为空，连 --config 都不加）
         let mut other = Command::new("yt-dlp");
-        push_common_args(&mut other, &settings, false, "https://evil.test/v");
+        let cfg = push_common_args(&mut other, &settings, false, "https://evil.test/v");
         let args: Vec<String> = other
             .as_std()
             .get_args()
@@ -1074,50 +1186,117 @@ mod tests {
             .collect();
         assert!(!args.iter().any(|a| a == "--referer"));
         assert!(!args.iter().any(|a| a == "X-Api-Key:k"));
+        assert!(cfg.is_empty());
+        cfg.apply(&mut other);
+        assert!(!other.as_std().get_args().any(|a| a == "--config"), "没有机密项时不加 --config");
     }
 
-    fn args_for(url: &str, token: &str) -> Vec<String> {
+    /// (命令行参数, 机密配置文本)
+    fn args_for(url: &str, token: &str) -> (Vec<String>, SecretConfig) {
         let settings = Settings {
             hf_token: token.into(),
             ..Settings::default()
         };
         let mut cmd = Command::new("yt-dlp");
-        push_common_args(&mut cmd, &settings, false, url);
-        cmd.as_std()
+        let cfg = push_common_args(&mut cmd, &settings, false, url);
+        let args = cmd
+            .as_std()
             .get_args()
             .map(|a| a.to_string_lossy().to_string())
-            .collect()
+            .collect();
+        (args, cfg)
     }
 
     #[test]
     fn hf_token_is_sent_as_authorization_header() {
-        let args = args_for("https://huggingface.co/org/repo/resolve/main/x.bin", "hf_secret");
-        let i = args
-            .iter()
-            .position(|a| a == "--add-headers")
-            .expect("HF 链接必须带认证头");
+        let (args, cfg) =
+            args_for("https://huggingface.co/org/repo/resolve/main/x.bin", "hf_secret");
         // 关键回归：FIELD:VALUE，不是 HOST:Name:Value
-        assert_eq!(args[i + 1], "Authorization:Bearer hf_secret");
+        assert!(
+            cfg.text().contains("--add-headers \"Authorization:Bearer hf_secret\""),
+            "{}",
+            cfg.text()
+        );
+        // token 不得出现在命令行上
+        assert!(!args.iter().any(|a| a.contains("hf_secret")), "{args:?}");
     }
 
     #[test]
     fn hf_token_is_not_sent_to_lookalike_hosts() {
         // 没有 token 时当然不加
-        assert!(!args_for("https://huggingface.co/x", "").iter().any(|a| a == "--add-headers"));
+        assert!(args_for("https://huggingface.co/x", "").1.is_empty());
         // 查询串里出现域名不算
-        assert!(!args_for("https://evil.example/?next=huggingface.co", "hf_secret")
-            .iter()
-            .any(|a| a == "--add-headers"));
+        assert!(args_for("https://evil.example/?next=huggingface.co", "hf_secret").1.is_empty());
         // 相似域名 / 后缀伪造不算
-        assert!(!args_for("https://huggingface.co.evil.example/x", "hf_secret")
-            .iter()
-            .any(|a| a == "--add-headers"));
-        assert!(!args_for("https://nothuggingface.co/x", "hf_secret")
-            .iter()
-            .any(|a| a == "--add-headers"));
+        assert!(args_for("https://huggingface.co.evil.example/x", "hf_secret").1.is_empty());
+        assert!(args_for("https://nothuggingface.co/x", "hf_secret").1.is_empty());
         // 子域仍然要带上
-        assert!(args_for("https://cdn-lfs.huggingface.co/x", "hf_secret")
-            .iter()
-            .any(|a| a == "--add-headers"));
+        assert!(!args_for("https://cdn-lfs.huggingface.co/x", "hf_secret").1.is_empty());
+    }
+
+    /// 机密一律不进命令行：代理凭据、请求头里的 key、HF token 都只在 stdin 配置里。
+    #[test]
+    fn secrets_travel_via_stdin_not_command_line() {
+        let settings = Settings {
+            proxy_enabled: true,
+            proxy_host: "127.0.0.1".into(),
+            proxy_port: 7890,
+            proxy_user: "alice".into(),
+            proxy_pass: "p@ss w0rd".into(),
+            hf_token: "hf_secret".into(),
+            header_presets: vec![crate::settings::HeaderPreset {
+                name: "site".into(),
+                host: "huggingface.co".into(),
+                headers: vec![crate::settings::HeaderKV {
+                    name: "X-Api-Key".into(),
+                    value: "key123".into(),
+                }],
+            }],
+            ..Settings::default()
+        };
+        let mut cmd = Command::new("yt-dlp");
+        let cfg = push_common_args(&mut cmd, &settings, false, "https://huggingface.co/o/r/resolve/main/x.bin");
+        cfg.apply(&mut cmd);
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        let cmdline = args.join(" ");
+        for secret in ["p@ss", "alice", "key123", "hf_secret", "X-Api-Key"] {
+            assert!(!cmdline.contains(secret), "机密 {secret:?} 出现在命令行: {cmdline}");
+        }
+        // 命令行上只有「从 stdin 读配置」的指针
+        let i = args.iter().position(|a| a == "--config").expect("应带 --config");
+        assert_eq!(args[i + 1], "-");
+        // 配置里三项齐全
+        let text = cfg.text();
+        assert!(text.contains("--proxy \"http://alice:p%40ss%20w0rd@127.0.0.1:7890\""), "{text}");
+        assert!(text.contains("--add-headers \"X-Api-Key:key123\""), "{text}");
+        assert!(text.contains("--add-headers \"Authorization:Bearer hf_secret\""), "{text}");
+        // 一行一个选项
+        assert_eq!(text.trim_end().lines().count(), 3);
+    }
+
+    /// 配置转义：yt-dlp 按 shlex 解析，`"` → `\"`、`\` → `\\`；换行直接拒绝。
+    #[test]
+    fn secret_config_quotes_like_shlex_and_rejects_newlines() {
+        let mut cfg = SecretConfig::default();
+        assert!(cfg.is_empty());
+        assert!(cfg.push(
+            "--add-headers",
+            "X-A:a b \"c\" \\d #e f@g"
+        ));
+        assert_eq!(cfg.text(), "--add-headers \"X-A:a b \\\"c\\\" \\\\d #e f@g\"\n");
+        // 行尾反斜杠也要成对
+        cfg.push("--proxy", "http://u:p\\@h:1\\");
+        assert!(cfg.text().ends_with("p\\\\@h:1\\\\\"\n"), "{}", cfg.text());
+
+        // 换行 / CR / NUL：拒绝，且什么都不追加
+        let before = cfg.text();
+        assert!(!cfg.push("--add-headers", "X-A:1\r\nX-B:2"));
+        assert!(!cfg.push("--add-headers", "X-A:1\n--some-other-option"));
+        assert!(!cfg.push("--add-headers", "X-A:\0"));
+        assert_eq!(cfg.text(), before);
     }
 }

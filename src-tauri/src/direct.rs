@@ -95,7 +95,12 @@ pub struct DirectProgress {
 /// token 交给第三方 CDN。用户把预设 host 限定到最终站点后即可正常下载。
 fn client_with(proxy: Option<&str>, block_cross_host: bool) -> Result<reqwest::Client, String> {
     let mut b = reqwest::Client::builder()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) VeloxGrab/0.1")
+        // 版本号跟着 Cargo 走：写死的 0.1 已经与真实版本脱节一年多，服务器按 UA
+        // 做统计/限流时看到的是一个不存在的版本，排查问题也对不上。
+        .user_agent(concat!(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) VeloxGrab/",
+            env!("CARGO_PKG_VERSION")
+        ))
         .connect_timeout(Duration::from_secs(20))
         // 这里绝对不能用 `timeout()`：reqwest 的 timeout 是「总超时」，从连接建立
         // 一直算到响应体读完。10 GB 文件在 2 MB/s 的线路上要 85 分钟，超过 1 小时
@@ -905,6 +910,82 @@ fn parse_content_range_first_byte(v: &str) -> Option<u64> {
     first.parse::<u64>().ok()
 }
 
+/// 段级重试的判定（纯函数 `retry_for_status` 给出）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Retry {
+    /// 值得再来一次。`Some(时长)` 是对端通过 `Retry-After` 明确要求的等待，
+    /// `None` 用默认的递增退避。
+    Yes(Option<Duration>),
+    /// 重试也白搭，立刻放弃：鉴权/签名失效、资源不存在、范围非法、对端
+    /// 不遵守 Range 语义。以前不分类型一律重试 3 次，403 也要空转 3 秒才
+    /// 向用户报错，还会对限流的服务器继续加压。
+    No,
+}
+
+/// 一段最长重试几次（不含首发）。
+const MAX_SEGMENT_ATTEMPTS: u32 = 3;
+/// `Retry-After` 最多听多少：对端可能要求等一小时，而退避期间任务只是
+/// 「看起来卡住」，封顶 10 秒后至少能让用户看到真实的错误。
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(10);
+
+/// 按分块请求的 HTTP 状态分类：该不该重试、该等多久。
+fn retry_for_status(st: reqwest::StatusCode, retry_after: Option<&str>) -> Retry {
+    use reqwest::StatusCode;
+    if st == StatusCode::TOO_MANY_REQUESTS {
+        // 只认「秒数」形态；HTTP 日期形态、负数、垃圾串都按「对端没说」
+        // 处理，退回默认退避。0 秒没有意义，按 1 秒计。
+        let secs = retry_after
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|s| s.max(1).min(MAX_RETRY_AFTER.as_secs()));
+        return Retry::Yes(secs.map(Duration::from_secs));
+    }
+    if st == StatusCode::REQUEST_TIMEOUT || st.is_server_error() {
+        return Retry::Yes(None);
+    }
+    // 其余 4xx（401/403/404/410/416…）：同一个 URL 再发一次结果不会变
+    Retry::No
+}
+
+/// 分段失败的错误：带上「重试有没有用」的判定。
+///
+/// 默认（由 `String`/`&str` 转换而来）是可重试——网络抖动、连接掐断、
+/// 写盘失败以外的瞬断都归这类；只有明确判定过的分支才标成不重试。
+#[derive(Debug)]
+struct SegmentError {
+    message: String,
+    retry: Retry,
+}
+
+impl SegmentError {
+    fn no_retry(message: String) -> Self {
+        Self { message, retry: Retry::No }
+    }
+}
+
+impl From<String> for SegmentError {
+    fn from(message: String) -> Self {
+        Self { message, retry: Retry::Yes(None) }
+    }
+}
+
+impl From<&str> for SegmentError {
+    fn from(message: &str) -> Self {
+        Self::from(message.to_string())
+    }
+}
+
+/// 退避等待，但每 100ms 看一眼取消标志——用户点了暂停/取消，不该还在替
+/// 上一次失败数秒。
+async fn backoff_unless_cancelled(d: Duration, cancel: &AtomicBool) {
+    let until = Instant::now() + d;
+    while Instant::now() < until {
+        if cancel.load(Ordering::SeqCst) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// 下载一段区间并写入文件的指定偏移
 #[allow(clippy::too_many_arguments)]
 async fn download_segment(
@@ -919,7 +1000,7 @@ async fn download_segment(
     counters: Arc<SegCounters>,
     seg_index: usize,
     cancel: Arc<AtomicBool>,
-) -> Result<u64, String> {
+) -> Result<u64, SegmentError> {
     let seg_len = end - start + 1;
     if already_done >= seg_len {
         return Ok(already_done);
@@ -943,7 +1024,14 @@ async fn download_segment(
 
     let st = resp.status();
     if st != reqwest::StatusCode::PARTIAL_CONTENT && st != reqwest::StatusCode::OK {
-        return Err(format!("分块请求返回 HTTP {st}"));
+        let retry_after = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok());
+        return Err(SegmentError {
+            message: format!("分块请求返回 HTTP {st}"),
+            retry: retry_for_status(st, retry_after),
+        });
     }
     // 200 表示服务器忽略了 Range，body 是**整个文件**而不是这一段。
     // 只有本次请求本身就覆盖整个文件时（单段、from == 0、end 是文件末尾），
@@ -951,7 +1039,9 @@ async fn download_segment(
     if st == reqwest::StatusCode::OK
         && (already_done > 0 || from != 0 || total == 0 || end + 1 != total)
     {
-        return Err("服务器忽略了 Range 请求，无法分块下载".into());
+        return Err(SegmentError::no_retry(
+            "服务器忽略了 Range 请求，无法分块下载".into(),
+        ));
     }
     // 206 必须核对 Content-Range 的区间起点：服务器/中间代理对 bytes=from-end
     // 回一段**内容不同**的 206（换缓存节点、文件已更换、区间被 clamp）时，
@@ -966,9 +1056,12 @@ async fn download_segment(
             .and_then(|v| v.to_str().ok());
         if let Some(first) = cr.and_then(parse_content_range_first_byte) {
             if first != from {
+                // 保持可重试：多半是中间缓存节点给了另一份文件的区间，换一个
+                // 节点重发就好
                 return Err(format!(
                     "服务器返回的区间起点 {first} 与请求的 {from} 不一致"
-                ));
+                )
+                .into());
             }
         }
     }
@@ -1013,9 +1106,9 @@ async fn download_segment(
                 counters.bytes[seg_index].store(written, Ordering::Relaxed);
             }
             let _ = file.flush().await;
-            return Err(format!(
+            return Err(SegmentError::no_retry(format!(
                 "服务器发送的数据超出分块声明的范围（>{seg_len} 字节），已中断"
-            ));
+            )));
         }
         buf.extend_from_slice(&chunk);
 
@@ -1679,8 +1772,12 @@ pub async fn download_direct(
                     // 段级重试：长任务撞上一次连接抖动/瞬断就整任务失败（有断点，
                     // 但要用户手动点继续），64 连接下概率不低。重试从该段**最新
                     // 已落盘**字节数续传；已取消就立即退出不重试。
-                    let mut attempt_err: Option<String> = None;
-                    for attempt in 0..3u32 {
+                    //
+                    // 只重试「重试可能有用」的失败（见 `Retry`）：鉴权失效、
+                    // 资源不存在这类立刻放弃；429 按 `Retry-After` 等，别火上浇油。
+                    let mut attempt_err: Option<SegmentError> = None;
+                    let mut attempt = 0u32;
+                    loop {
                         if cancel2.load(Ordering::SeqCst) {
                             break;
                         }
@@ -1708,17 +1805,25 @@ pub async fn download_direct(
                                 if cancel2.load(Ordering::SeqCst) {
                                     break;
                                 }
+                                let retry = e.retry;
                                 attempt_err = Some(e);
+                                attempt += 1;
+                                // 不重试的错误，或次数用尽：到头了，不再白等一次退避
+                                let Retry::Yes(after) = retry else {
+                                    break;
+                                };
+                                if attempt >= MAX_SEGMENT_ATTEMPTS {
+                                    break;
+                                }
+                                let wait = after
+                                    .unwrap_or_else(|| Duration::from_millis(500 * u64::from(attempt)));
                                 // 退避间隔递增，避免撞上还没恢复的对端
-                                tokio::time::sleep(Duration::from_millis(
-                                    500 * (u64::from(attempt) + 1),
-                                ))
-                                .await;
+                                backoff_unless_cancelled(wait, &cancel2).await;
                             }
                         }
                     }
                     let out = match attempt_err {
-                        Some(e) => Err(e),
+                        Some(e) => Err(e.message),
                         // 取消中断时也按 Ok 返回已写字节：外层按 cancel 标志
                         // 统一落断点，与旧的单轮语义一致。
                         None => Ok(counters2.bytes[i].load(Ordering::Relaxed)),
@@ -2020,8 +2125,10 @@ pub fn download_ftp_managed(
     let target = temp_path_for(&final_target, task_id);
 
     // 断点：direct 的 PartMeta（url 一致才认）。伪造/换 URL 弃断点从头下。
-    let resume_done = PartMeta::load(&target)
-        .filter(|m| m.url == url)
+    // 远端修改时间随断点一起记：续传时 ftp 侧拿 MDTM 对照，资源换过即弃断点。
+    let meta = PartMeta::load(&target).filter(|m| m.url == url);
+    let resume_done = meta
+        .as_ref()
         .map(|m| m.segments_done.iter().copied().sum())
         .unwrap_or(0);
     if resume_done == 0 {
@@ -2034,10 +2141,12 @@ pub fn download_ftp_managed(
     let total_cell = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let total_cell2 = total_cell.clone();
 
-    let (written, total) = crate::ftp::download_ftp(
+    // SIZE / MDTM 一到手就落到 server_info：取消路径下也要拿它记断点。
+    let mut server_info = crate::ftp::FtpServerInfo::default();
+    let attempt = crate::ftp::download_ftp(
         url,
         &target,
-        resume_done,
+        crate::ftp::FtpResume { done: resume_done, modified: meta.as_ref().and_then(|m| m.last_modified.clone()) },
         cancel,
         rate_kb,
         |done| {
@@ -2062,7 +2171,20 @@ pub fn download_ftp_managed(
             last_bytes = done;
             last_t = now;
         },
-    )?;
+        &mut server_info,
+    );
+    // 取消/暂停时 ftp 侧返回 Err(ERR_CANCELLED)：**不能**用 `?` 直接抛出——
+    // 那样下面「落断点」的分支永远走不到，暂停后恢复只能从头下（旧实现的
+    // 断点续传正是这样失效的）。先把已落盘字节记下来再向上报取消。
+    let (written, total) = match attempt {
+        Ok(v) => v,
+        Err(e) => {
+            if is_cancelled_error(&e) {
+                save_ftp_breakpoint(&target, url, &server_info);
+            }
+            return Err(e);
+        }
+    };
     total_cell.store(total.unwrap_or(0), Ordering::Relaxed);
 
     if cancel.load(Ordering::SeqCst) {
@@ -2072,7 +2194,7 @@ pub fn download_ftp_managed(
             segments_total: vec![total.unwrap_or(written)],
             segments_done: vec![written],
             etag: None,
-            last_modified: None,
+            last_modified: server_info.modified.clone(),
         };
         meta.save(&target);
         return Err(ERR_CANCELLED.to_string());
@@ -2093,9 +2215,89 @@ pub fn download_ftp_managed(
     finish_download(&target, &final_target, url, false)
 }
 
+/// FTP 暂停/取消时落断点：以磁盘上的实际字节数为准，连同远端大小与修改时间
+/// 一起记——下次续传时 ftp 侧拿 MDTM 对照，资源换过就弃断点。
+/// 一个字节都没落盘就不留断点文件。
+fn save_ftp_breakpoint(target: &Path, url: &str, server_info: &crate::ftp::FtpServerInfo) {
+    let done = std::fs::metadata(target).map(|m| m.len()).unwrap_or(0);
+    if done == 0 {
+        PartMeta::remove(target);
+        return;
+    }
+    PartMeta {
+        url: url.to_string(),
+        total: server_info.total.unwrap_or(0),
+        segments_total: vec![server_info.total.unwrap_or(done)],
+        segments_done: vec![done],
+        etag: None,
+        last_modified: server_info.modified.clone(),
+    }
+    .save(target);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reqwest::StatusCode;
+
+    /// 段级重试只重试「重试可能有用」的失败。
+    #[test]
+    fn segment_retry_depends_on_status() {
+        // 鉴权 / 签名失效 / 资源没了 / 范围非法：重试白搭
+        for st in [401, 403, 404, 410, 416, 400] {
+            assert_eq!(
+                retry_for_status(StatusCode::from_u16(st).unwrap(), None),
+                Retry::No,
+                "{st} 不应重试"
+            );
+        }
+        // 对端故障、超时：值得再来
+        for st in [408, 500, 502, 503, 504] {
+            assert_eq!(
+                retry_for_status(StatusCode::from_u16(st).unwrap(), None),
+                Retry::Yes(None),
+                "{st} 应重试"
+            );
+        }
+        // 限流：没有 Retry-After 就按默认退避
+        let too_many = StatusCode::TOO_MANY_REQUESTS;
+        assert_eq!(retry_for_status(too_many, None), Retry::Yes(None));
+        // 秒数形态：原样采用；太大封顶 10 秒；0 按 1 秒
+        assert_eq!(retry_for_status(too_many, Some("3")), Retry::Yes(Some(Duration::from_secs(3))));
+        assert_eq!(retry_for_status(too_many, Some("3600")), Retry::Yes(Some(MAX_RETRY_AFTER)));
+        assert_eq!(retry_for_status(too_many, Some("0")), Retry::Yes(Some(Duration::from_secs(1))));
+        // 不是合法秒数（垃圾串 / 负数 / HTTP 日期）：当作对端没说，默认退避
+        for junk in ["abc", "-5", "Wed, 21 Oct 2015 07:28:00 GMT", ""] {
+            assert_eq!(retry_for_status(too_many, Some(junk)), Retry::Yes(None), "{junk:?}");
+        }
+    }
+
+    /// 错误类型：默认可重试，只有明确判定过的分支才不重试。
+    #[test]
+    fn segment_error_defaults_to_retryable() {
+        let e: SegmentError = "读取数据流失败".into();
+        assert_eq!(e.message, "读取数据流失败");
+        assert_eq!(e.retry, Retry::Yes(None));
+        let e: SegmentError = String::from("请求失败: x").into();
+        assert_eq!(e.retry, Retry::Yes(None));
+        let e = SegmentError::no_retry("服务器忽略了 Range 请求".into());
+        assert_eq!(e.retry, Retry::No);
+        assert_eq!(e.message, "服务器忽略了 Range 请求");
+    }
+
+    /// 退避期间取消必须立刻醒：不等满时长。
+    #[tokio::test]
+    async fn backoff_wakes_up_on_cancel() {
+        let cancel = AtomicBool::new(false);
+        let t0 = Instant::now();
+        backoff_unless_cancelled(Duration::from_millis(300), &cancel).await;
+        assert!(t0.elapsed() >= Duration::from_millis(250), "没被取消就该等满");
+
+        let cancel = AtomicBool::new(true);
+        let t0 = Instant::now();
+        backoff_unless_cancelled(Duration::from_secs(30), &cancel).await;
+        assert!(t0.elapsed() < Duration::from_secs(5), "已取消应立即返回");
+    }
 
     /// ERR_CANCELLED 的生产/消费配对：三个停止点发出的文本必须被
     /// is_cancelled_error 认出，普通失败不得误判（P3 收尾项）。
@@ -2109,6 +2311,45 @@ mod tests {
         assert!(!is_cancelled_error("服务器返回 HTTP 403"));
         assert!(!is_cancelled_error("请求失败: connection reset"));
         assert!(!is_cancelled_error("前缀已取消后缀"));
+        // FTP 侧的取消文本必须与这里是同一个值，否则暂停后落不了断点
+        assert!(is_cancelled_error(crate::ftp::ERR_CANCELLED));
+    }
+
+    /// FTP 暂停落断点：以磁盘实际字节数为准，远端大小与修改时间一起记；
+    /// 空文件不留断点。
+    #[test]
+    fn ftp_breakpoint_records_disk_length_and_remote_anchor() {
+        let dir = std::env::temp_dir().join(format!("veloxgrab_ftp_bp_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("iso.bin");
+        std::fs::write(&target, b"partial-bytes").unwrap();
+
+        let info = crate::ftp::FtpServerInfo {
+            total: Some(1000),
+            modified: Some("20261205120000".into()),
+        };
+        save_ftp_breakpoint(&target, "ftp://h/iso.bin", &info);
+        let m = PartMeta::load(&target).expect("断点必须落盘");
+        assert_eq!(m.url, "ftp://h/iso.bin");
+        assert_eq!(m.segments_done.iter().copied().sum::<u64>(), b"partial-bytes".len() as u64);
+        assert_eq!(m.total, 1000);
+        assert_eq!(m.last_modified.as_deref(), Some("20261205120000"));
+
+        // 服务器不给 SIZE / MDTM：断点照样落，只是没有远端锚点
+        std::fs::write(&target, b"xy").unwrap();
+        save_ftp_breakpoint(&target, "ftp://h/iso.bin", &Default::default());
+        let m = PartMeta::load(&target).expect("无锚点也要能落断点");
+        assert_eq!(m.segments_done, vec![2]);
+        assert_eq!(m.total, 0);
+        assert!(m.last_modified.is_none());
+
+        // 一个字节都没写：不留下断点文件
+        std::fs::write(&target, b"").unwrap();
+        save_ftp_breakpoint(&target, "ftp://h/iso.bin", &info);
+        assert!(PartMeta::load(&target).is_none(), "空文件不得留下断点");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 取消已置位时 rate_wait 必须立即返回：低限速下点暂停/取消，

@@ -29,6 +29,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::OnceLock;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -52,6 +53,62 @@ fn hide_console(mut cmd: Command) -> Command {
 
 /// 前端监听的事件名（`app.emit(EXTERNAL_LINK_EVENT, ...)`）。
 pub const EXTERNAL_LINK_EVENT: &str = "external-link";
+
+/// `auto=1` 的凭证（链接参数 `vk`）。
+///
+/// `auto` 让前端跳过「另存为」面板直接入队——这是给扩展显式投递用的。可
+/// 链接本身只是一串文本，任何网页都能手写一个 `veloxgrab://add?...&auto=1`：
+/// 浏览器问过一次「始终允许」之后，页面就能往用户的默认下载目录静默写文件。
+/// 所以「自动入队」不能靠链接里自称，要靠**别人拿不出来的凭证**：由每安装
+/// 的桥接 token（非公开时才用，见 `bridge::authority_token`）派生的一段摘要，
+/// 由桥 / NM 宿主这两条进程内链路在生成链接时附加，解析时比对。
+///
+/// 为什么不直接放 token：链接会作为 argv 传给 GUI 进程（NM 冷启动），命令行
+/// 本机进程读得到；摘要不泄露 token 本身。NM 宿主是另一个进程，所以凭证不能
+/// 是进程内随机数，只能来自两进程都读得到的每安装值。
+///
+/// 凭证拿不到（开发构建、token 还是公开值）时不附加——那条链接照常走面板，
+/// 少一步自动化，不多一分风险。
+static AUTO_PROOF: OnceLock<Option<String>> = OnceLock::new();
+
+/// 单测进程用的固定凭证：既不读用户配置目录，又让「链路生成的链接带对凭证」
+/// 这件事可断言。
+#[cfg(test)]
+const TEST_AUTO_PROOF: &str = "veloxgrab-unit-test-auto-proof";
+
+fn auto_proof() -> Option<&'static str> {
+    AUTO_PROOF.get_or_init(compute_auto_proof).as_deref()
+}
+
+#[cfg(test)]
+fn compute_auto_proof() -> Option<String> {
+    Some(TEST_AUTO_PROOF.to_string())
+}
+
+#[cfg(not(test))]
+fn compute_auto_proof() -> Option<String> {
+    let key = crate::bridge::authority_token()?;
+    let digest = crate::hash::sha256_bytes(format!("veloxgrab:auto:{key}").as_bytes()).ok()?;
+    Some(crate::dpapi::to_hex(&digest))
+}
+
+/// 给桥 / NM 宿主生成的链接附加 auto 凭证。拿不到凭证时原样返回。
+pub fn with_auto_proof(mut link: String) -> String {
+    if let Some(p) = auto_proof() {
+        link.push_str("&vk=");
+        link.push_str(p);
+    }
+    link
+}
+
+/// `auto` 是否可信：标量、凭证、期望值三者缺一不可。
+/// 空凭证与「没有期望值」相遇时**不得**互相抵消成通过。
+fn auto_is_trusted(flag: bool, proof: Option<&str>, expected: Option<&str>) -> bool {
+    let Some(proof) = proof.filter(|p| !p.is_empty()) else {
+        return false;
+    };
+    flag && expected == Some(proof)
+}
 
 /// 协议名。注册表键与 URL scheme 都用它。
 pub const SCHEME: &str = "veloxgrab";
@@ -130,7 +187,8 @@ pub fn parse_deep_link(raw: &str) -> Result<LinkRequest, String> {
     let mut save_dir = None;
     let mut threads = None;
     let mut referer = None;
-    let mut auto = false;
+    let mut auto_flag = false;
+    let mut auto_proof_seen: Option<String> = None;
 
     for pair in query.split('&') {
         if pair.is_empty() {
@@ -155,13 +213,20 @@ pub fn parse_deep_link(raw: &str) -> Result<LinkRequest, String> {
             // 只接受 http(s) 字面量，其它（file:/javascript:）一律丢弃——
             // 它会直接变成发往目标服务器的请求头值。
             "referer" | "ref" | "r" => referer = Some(v),
-            // auto=1：扩展显式投递（桥/NM 链接由 build_link_from_json 统一
-            // 注入）。前端据此跳过「另存为」面板直接入队——见 bridge.rs 里
-            // 对 auto 语义的说明。手动构造的链接不带它，面板照常。
-            "auto" => auto = matches!(v.as_str(), "1" | "true" | "yes" | "on"),
+            // auto=1：扩展显式投递的**自称**，单靠它不算数——还要带凭证 vk
+            // （桥/NM 链接由 with_auto_proof 统一附加）。前端据此跳过
+            // 「另存为」面板直接入队。手动构造的链接拿不到凭证，照常走面板。
+            "auto" => auto_flag = matches!(v.as_str(), "1" | "true" | "yes" | "on"),
+            "vk" => auto_proof_seen = Some(v),
             _ => {}
         }
     }
+
+    let auto = auto_is_trusted(
+        auto_flag,
+        auto_proof_seen.as_deref(),
+        auto_proof(),
+    );
 
     let url = url
         .map(|u| u.trim().to_string())
@@ -207,8 +272,8 @@ pub struct LinkRequest {
     /// 页面地址，作为 Referer 附加到直链请求（防盗链直链需要）。
     #[serde(default)]
     pub referer: Option<String>,
-    /// auto=1：扩展显式投递，前端跳过「另存为」面板直接入队。
-    /// 手动构造的协议链接不带此标记（缺省 false），照常走面板。
+    /// auto=1 且带有效凭证：扩展显式投递，前端跳过「另存为」面板直接入队。
+    /// 手动构造的协议链接拿不到凭证（缺省 false），照常走面板。
     #[serde(default)]
     pub auto: bool,
 }
@@ -386,15 +451,45 @@ mod tests {
         assert_eq!(r.url, "https://a.com/f?id=2&x=1");
     }
 
-    /// auto 标记：扩展投递的链接带 auto=1，手动构造的不带。
-    /// 前端据此决定跳不跳「另存为」面板——漏解析会让拦截路径丢下载。
+    /// auto 标记：只有「auto=1 + 有效凭证」才算扩展投递。
+    /// 前端据此决定跳不跳「另存为」面板——漏解析会让拦截路径丢下载，
+    /// 认错则任何网页都能往默认下载目录静默写文件。
     #[test]
-    fn auto_flag_is_parsed() {
-        // 扩展投递形态（build_link_from_json 的产物总以 &auto=1 结尾）
-        let r = parse_deep_link("veloxgrab://add?url=https%3A%2F%2Fa.com%2Fx.zip&auto=1").unwrap();
-        assert!(r.auto, "auto=1 必须解析为 true");
-        let r = parse_deep_link("veloxgrab://add?url=https%3A%2F%2Fa.com%2Fx.zip&auto=true").unwrap();
+    fn auto_flag_needs_valid_proof() {
+        // 扩展投递形态：桥/NM 生成的链接 = auto=1 + 凭证
+        let trusted = format!(
+            "veloxgrab://add?url=https%3A%2F%2Fa.com%2Fx.zip&auto=1&vk={TEST_AUTO_PROOF}"
+        );
+        let r = parse_deep_link(&trusted).unwrap();
+        assert!(r.auto, "auto=1 + 有效凭证必须解析为 true");
+        // 凭证排在 auto 之前也一样（参数顺序不应影响判定）
+        let r = parse_deep_link(&format!(
+            "veloxgrab://add?vk={TEST_AUTO_PROOF}&url=https%3A%2F%2Fa.com%2Fx.zip&auto=true"
+        ))
+        .unwrap();
         assert!(r.auto);
+        // with_auto_proof 的产物正是这个形态
+        let built = with_auto_proof("veloxgrab://add?url=https%3A%2F%2Fa.com%2Fx.zip&auto=1".to_string());
+        assert_eq!(built, trusted);
+        assert!(built.starts_with("veloxgrab://add?url=https%3A%2F%2Fa.com%2Fx.zip&auto=1&vk="));
+        assert!(!built.contains("veloxgrab://add?url=https://a.com"), "目标 URL 保持编码");
+
+        // 网页手工构造：光有 auto=1 不算
+        let r = parse_deep_link("veloxgrab://add?url=https%3A%2F%2Fa.com%2Fx.zip&auto=1").unwrap();
+        assert!(!r.auto, "没有凭证的 auto=1 必须落回面板");
+        let r = parse_deep_link("veloxgrab://add?url=https%3A%2F%2Fa.com%2Fx.zip&auto=true").unwrap();
+        assert!(!r.auto);
+        // 乱写 / 空凭证同样不算
+        let r = parse_deep_link("veloxgrab://add?url=https%3A%2F%2Fa.com%2Fx.zip&auto=1&vk=nope").unwrap();
+        assert!(!r.auto);
+        let r = parse_deep_link("veloxgrab://add?url=https%3A%2F%2Fa.com%2Fx.zip&auto=1&vk=").unwrap();
+        assert!(!r.auto);
+        // 有凭证但没写 auto：照常走面板（凭证不单独生效）
+        let r = parse_deep_link(&format!(
+            "veloxgrab://add?url=https%3A%2F%2Fa.com%2Fx.zip&vk={TEST_AUTO_PROOF}"
+        ))
+        .unwrap();
+        assert!(!r.auto);
 
         // 手动形态：缺省 = false（照常走面板）
         let r = parse_deep_link("veloxgrab://add?url=https%3A%2F%2Fa.com%2Fx.zip").unwrap();
@@ -407,6 +502,18 @@ mod tests {
         // bare-url 形态永远不带 auto（手动粘贴）
         let r = parse_deep_link("veloxgrab://https://a.com/x.zip").unwrap();
         assert!(!r.auto);
+    }
+
+    /// auto_is_trusted 的边界：空凭证与「没有期望值」不得互相抵消成通过。
+    #[test]
+    fn auto_trust_edge_cases() {
+        assert!(auto_is_trusted(true, Some("k"), Some("k")));
+        assert!(!auto_is_trusted(false, Some("k"), Some("k")), "标量没置位");
+        assert!(!auto_is_trusted(true, None, None), "两边都没有 ≠ 通过");
+        assert!(!auto_is_trusted(true, Some(""), None), "空凭证 ≠ 没有期望值");
+        assert!(!auto_is_trusted(true, Some(""), Some("")), "两边皆空 ≠ 通过");
+        assert!(!auto_is_trusted(true, Some("k"), None), "本机没有凭证能力");
+        assert!(!auto_is_trusted(true, Some("k"), Some("other")), "凭证不符");
     }
 
     /// Referer 参数（浏览器扩展带来的页面地址）：只接受 http(s)，其它丢弃。

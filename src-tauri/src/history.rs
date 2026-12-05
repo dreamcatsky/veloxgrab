@@ -478,17 +478,29 @@ fn mirror() -> std::sync::MutexGuard<'static, Vec<HistoryEntry>> {
 }
 
 /// 写线程句柄：全局唯一，首次使用时惰性起线程。
-static WRITER: OnceLock<Mutex<Sender<Op>>> = OnceLock::new();
+static WRITER: OnceLock<Option<Mutex<Sender<Op>>>> = OnceLock::new();
 
-fn sender() -> &'static Mutex<Sender<Op>> {
-    WRITER.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<Op>();
-        std::thread::Builder::new()
-            .name("history-writer".into())
-            .spawn(move || writer_loop(rx))
-            .expect("起历史写线程失败");
-        Mutex::new(tx)
-    })
+///
+/// 起**不来**线程时返回 None 而不是 panic：`submit` 多在持有全局 tasks 锁的
+/// 临界区里被调用，panic 会毒化那把锁，整个任务表跟着遭殃——比「这一会话
+/// 历史不落盘」糟得多。没缓存住失败，下次调用还会再试（线程起不来多半是
+/// 临时的资源不足）。
+fn sender() -> Option<&'static Mutex<Sender<Op>>> {
+    WRITER
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<Op>();
+            match std::thread::Builder::new()
+                .name("history-writer".into())
+                .spawn(move || writer_loop(rx))
+            {
+                Ok(_) => Some(Mutex::new(tx)),
+                Err(e) => {
+                    eprintln!("[history] 起历史写线程失败，本次会话历史不落盘: {e}");
+                    None
+                }
+            }
+        })
+        .as_ref()
 }
 
 /// 提交一个操作。非阻塞（通道发送微秒级），因此可以在持有 tasks 锁时调用。
@@ -500,7 +512,9 @@ fn submit(op: Op) {
     if cfg!(test) {
         return;
     }
-    let lock = sender();
+    let Some(lock) = sender() else {
+        return;
+    };
     // 中毒说明写线程 panic 过（磁盘 IO 路径本身不 panic，多半是未来改动引入）：
     // 取内层继续用，而不是让整个应用的落盘从此沉默。
     let tx = lock.lock().unwrap_or_else(|e| e.into_inner());
